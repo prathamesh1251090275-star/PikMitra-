@@ -1,0 +1,8 @@
+{
+  "name": "Peek Mitra - Maharashtra Crop Recommendation",
+  "description": "Smart Tehsil-level crop recommendation and agro-economic advisor for Maharashtra farmers.",
+  "permissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

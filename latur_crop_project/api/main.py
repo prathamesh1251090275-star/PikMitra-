@@ -1,0 +1,833 @@
+"""Stdlib ThreadingHTTPServer exposing the Hybrid Crop Recommendation Engine API."""
+
+import argparse
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any, Deque, Dict, Optional, Set
+from urllib.parse import parse_qs, unquote, urlparse
+
+from ..config import DB_PATH
+from ..db import check_db_health, get_connection
+from ..init_db import ensure_database_initialized
+from ..recommendation_engine.hybrid_engine import (
+    HybridRecommendationEngine,
+    LocationValidationError,
+    normalize_location_name,
+)
+from ..recommendation_engine.mandi_api import MandiPriceService
+from ..recommendation_engine.market_scoring import (
+    _aggregate_modal_prices,
+    _deduplicate_price_rows,
+    compute_historical_price_trend,
+    score_market,
+)
+from ..recommendation_engine.soil_scoring import (
+    analyze_soil_health_gap,
+    normalize_soil_record,
+    validate_soil_lab_inputs,
+)
+from .schemas import parse_recommendation_request
+
+def _env_str(name: str) -> str:
+    val = (os.environ.get(name) or "").strip()
+    if not val or val.lower() in ("not used", "leave unset"):
+        return ""
+    return val
+
+
+def _env_int(name: str, default: int, min_val: int = 0) -> int:
+    raw = _env_str(name)
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+        return parsed if parsed >= min_val else default
+    except ValueError:
+        return default
+
+
+MAX_REQUEST_BODY_BYTES = _env_int("MAX_REQUEST_BODY_BYTES", 256 * 1024, min_val=1024)
+DEFAULT_RATE_LIMIT_MAX = _env_int("PYTHON_API_RATE_LIMIT", 240, min_val=0)
+DEFAULT_RATE_LIMIT_WINDOW_SEC = _env_int("RATE_LIMIT_WINDOW_SEC", 60, min_val=1)
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds MAX_REQUEST_BODY_BYTES."""
+
+
+def _build_allowed_origins() -> Set[str]:
+    origins: Set[str] = {
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    }
+    port = _env_str("PORT")
+    if port and port.isdigit():
+        origins.add(f"http://localhost:{port}")
+        origins.add(f"http://127.0.0.1:{port}")
+    app_url = _env_str("APP_URL").rstrip("/")
+    if app_url:
+        origins.add(app_url)
+    extra = _env_str("ALLOWED_ORIGINS")
+    for item in extra.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned and cleaned.lower() not in ("not used", "leave unset"):
+            origins.add(cleaned)
+    return origins
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self, max_requests: int = DEFAULT_RATE_LIMIT_MAX, window_sec: int = DEFAULT_RATE_LIMIT_WINDOW_SEC):
+        self.max_requests = max_requests
+        self.window_sec = max(1, window_sec)
+        self._hits: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        if self.max_requests <= 0:
+            return True, 0
+        now = time.monotonic()
+        cutoff = now - self.window_sec
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= self.max_requests:
+                retry_after = max(1, int(self.window_sec - (now - q[0])) + 1)
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+
+class RecommendationHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        db_path: str = DB_PATH,
+        mandi_service: Optional[MandiPriceService] = None,
+        rate_limit_max: Optional[int] = None,
+        rate_limit_window_sec: int = DEFAULT_RATE_LIMIT_WINDOW_SEC,
+        allowed_origins: Optional[Set[str]] = None,
+    ):
+        self.db_path = db_path
+        self.engine = HybridRecommendationEngine(db_path=db_path)
+        self.mandi_service = mandi_service or MandiPriceService(db_path=db_path)
+        env_secret = _env_str("SESSION_SECRET").encode("utf-8")
+        self.token_secret = env_secret if env_secret else secrets.token_bytes(32)
+        self.allowed_origins = allowed_origins if allowed_origins is not None else _build_allowed_origins()
+        self.rate_limiter = SlidingWindowRateLimiter(
+            max_requests=DEFAULT_RATE_LIMIT_MAX if rate_limit_max is None else rate_limit_max,
+            window_sec=rate_limit_window_sec,
+        )
+        super().__init__(server_address, RequestHandlerClass)
+
+    def hash_farmer_token(self, raw_token: str) -> str:
+        return hmac.new(self.token_secret, raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+class RecommendationHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress default stderr logging to avoid leaking query parameters or tokens
+        return
+
+    def _is_origin_allowed(self, origin: Optional[str]) -> bool:
+        if not origin:
+            return False
+        norm = origin.strip().rstrip("/")
+        if norm in self.server.allowed_origins:
+            return True
+        # Allow same-host origin when proxied from the frontend host
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+        if host and norm in (f"https://{host}", f"http://{host}"):
+            return True
+        return False
+
+    def _send_cors_headers(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and self._is_origin_allowed(origin):
+            self.send_header("Access-Control-Allow-Origin", origin.strip().rstrip("/"))
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Farmer-Token")
+
+    def _send_json(self, status: int, data: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_rate_limit(self) -> bool:
+        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        client_ip = fwd or (self.client_address[0] if self.client_address else "unknown")
+        allowed, retry_after = self.server.rate_limiter.allow(client_ip)
+        if not allowed:
+            self._send_json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": "Too many requests, please try again later", "code": "RATE_LIMITED"},
+                extra_headers={"Retry-After": str(retry_after)},
+            )
+            return False
+        return True
+
+    def _extract_auth_token(self) -> Optional[str]:
+        auth_hdr = (self.headers.get("Authorization") or "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            if 16 <= len(tok) <= 256:
+                return tok
+        x_tok = (self.headers.get("X-Farmer-Token") or "").strip()
+        if 16 <= len(x_tok) <= 256:
+            return x_tok
+        return None
+
+    def _is_admin_token(self, token: Optional[str]) -> bool:
+        configured = _env_str("ADMIN_API_TOKEN")
+        if not configured or not token:
+            return False
+        return hmac.compare_digest(token, configured)
+
+    def _read_json_body(self) -> Optional[Dict[str, Any]]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length < 0:
+            raise ValueError("Invalid Content-Length header")
+        if length > MAX_REQUEST_BODY_BYTES:
+            raise PayloadTooLargeError("Request body exceeds maximum allowed size")
+        if length == 0:
+            return {}
+        raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) > MAX_REQUEST_BODY_BYTES:
+            raise PayloadTooLargeError("Request body exceeds maximum allowed size")
+        return json.loads(raw_bytes.decode("utf-8"))
+
+    def do_OPTIONS(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and not self._is_origin_allowed(origin):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "Origin not allowed", "code": "CORS_FORBIDDEN"},
+            )
+            return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        if not self._check_rate_limit():
+            return
+        try:
+            self._handle_get()
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "Database is unavailable or uninitialized", "code": "DATABASE_UNAVAILABLE"},
+            )
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "Internal server error", "code": "INTERNAL_ERROR"},
+            )
+
+    def do_DELETE(self) -> None:
+        if not self._check_rate_limit():
+            return
+        try:
+            self._handle_delete()
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "Database is unavailable or uninitialized", "code": "DATABASE_UNAVAILABLE"},
+            )
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "Internal server error", "code": "INTERNAL_ERROR"},
+            )
+
+    def _handle_delete(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if path.startswith("/api/soil-reports/"):
+            id_part = path[len("/api/soil-reports/"):]
+            if not id_part.isdigit():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid report id", "code": "VALIDATION_ERROR"})
+                return
+            token = self._extract_auth_token()
+            if not token:
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Authentication required to delete soil reports", "code": "UNAUTHORIZED"},
+                )
+                return
+            report_id = int(id_part)
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                row = conn.execute(
+                    "SELECT id, owner_token_hash FROM soil_lab_reports WHERE id = ?",
+                    (report_id,),
+                ).fetchone()
+                if not row:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Soil report not found", "code": "NOT_FOUND"})
+                    return
+                owner_hash = row["owner_token_hash"]
+                caller_hash = self.server.hash_farmer_token(token)
+                if not self._is_admin_token(token) and (not owner_hash or not hmac.compare_digest(owner_hash, caller_hash)):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "Forbidden: you do not own this soil report", "code": "FORBIDDEN"},
+                    )
+                    return
+                conn.execute("DELETE FROM soil_lab_reports WHERE id = ?", (report_id,))
+                conn.commit()
+            finally:
+                conn.close()
+            self._send_json(HTTPStatus.OK, {"deleted": True, "id": report_id})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found", "code": "NOT_FOUND"})
+
+    def _handle_get(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+
+        if path == "/api/health":
+            health = check_db_health(self.server.db_path)
+            if not health.get("ok"):
+                self._send_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "status": "degraded",
+                        "engine": "hybrid_python_v1",
+                        "code": "DATABASE_UNAVAILABLE",
+                        "reason": health.get("reason", "unavailable"),
+                    },
+                )
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "status": "ok",
+                    "engine": "hybrid_python_v1",
+                    "schema_version": health.get("schema_version"),
+                    "counts": health.get("counts"),
+                },
+            )
+            return
+
+        if path == "/api/regions":
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT r.region_id, r.division, r.district, r.tehsil, r.latitude, r.longitude,
+                           s.ph, s.ec, s.ec_unit, s.organic_carbon, s.nitrogen, s.phosphorus, s.potassium,
+                           s.measurement_date, s.data_source
+                    FROM regions r
+                    LEFT JOIN soil_data s ON s.region_id = r.region_id
+                    ORDER BY r.district, r.tehsil
+                    """
+                ).fetchall()
+                regions = [dict(r) for r in rows]
+            finally:
+                conn.close()
+            self._send_json(HTTPStatus.OK, {"regions": regions})
+            return
+
+        if path == "/api/soil-reports" or path.startswith("/api/soil-reports/"):
+            token = self._extract_auth_token()
+            if not token:
+                self._send_json(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"error": "Authentication required to access farmer soil reports", "code": "UNAUTHORIZED"},
+                )
+                return
+
+            is_admin = self._is_admin_token(token)
+            caller_hash = self.server.hash_farmer_token(token)
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                if path.startswith("/api/soil-reports/"):
+                    id_part = path[len("/api/soil-reports/"):]
+                    if not id_part.isdigit():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid report id", "code": "VALIDATION_ERROR"})
+                        return
+                    row = conn.execute(
+                        """
+                        SELECT id, region_id, profile_name, ph, ec, ec_unit,
+                               organic_carbon, nitrogen, phosphorus, potassium,
+                               measurement_date, data_source, owner_token_hash, created_at
+                        FROM soil_lab_reports
+                        WHERE id = ?
+                        """,
+                        (int(id_part),),
+                    ).fetchone()
+                    if not row:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Soil report not found", "code": "NOT_FOUND"})
+                        return
+                    owner_hash = row["owner_token_hash"]
+                    if not is_admin and (not owner_hash or not hmac.compare_digest(owner_hash, caller_hash)):
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "Forbidden: you do not have access to this soil report", "code": "FORBIDDEN"},
+                        )
+                        return
+                    report_dict = dict(row)
+                    report_dict.pop("owner_token_hash", None)
+                    self._send_json(HTTPStatus.OK, {"report": report_dict})
+                    return
+
+                if is_admin:
+                    rows = conn.execute(
+                        """
+                        SELECT id, region_id, profile_name, ph, ec, ec_unit,
+                               organic_carbon, nitrogen, phosphorus, potassium,
+                               measurement_date, data_source, created_at
+                        FROM soil_lab_reports
+                        ORDER BY id DESC
+                        LIMIT 20
+                        """
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT id, region_id, profile_name, ph, ec, ec_unit,
+                               organic_carbon, nitrogen, phosphorus, potassium,
+                               measurement_date, data_source, created_at
+                        FROM soil_lab_reports
+                        WHERE owner_token_hash = ?
+                        ORDER BY id DESC
+                        LIMIT 20
+                        """,
+                        (caller_hash,),
+                    ).fetchall()
+                reports = [dict(r) for r in rows]
+            finally:
+                conn.close()
+            self._send_json(HTTPStatus.OK, {"reports": reports})
+            return
+
+        if path == "/api/market/history":
+            qs = parse_qs(parsed.query)
+            district = normalize_location_name((qs.get("district") or ["Latur"])[0])
+            if not district or len(district) > 100:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
+                return
+            crop_id = (qs.get("crop") or qs.get("crop_id") or [None])[0]
+            market = (qs.get("market") or [None])[0]
+            target_date = (qs.get("date") or [None])[0]
+            start_date = (qs.get("start_date") or [None])[0]
+            end_date = (qs.get("end_date") or [None])[0]
+            state = (qs.get("state") or [None])[0]
+            refresh = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+
+            # Verify DB exists before querying
+            conn_chk = get_connection(self.server.db_path, require_existing=True)
+            conn_chk.close()
+
+            try:
+                hist_res = self.server.mandi_service.query_history(
+                    district=district,
+                    crop_id=crop_id.strip().lower() if crop_id else None,
+                    market=market,
+                    target_date=target_date,
+                    start_date=start_date,
+                    end_date=end_date,
+                    state=state,
+                    refresh=refresh,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "VALIDATION_ERROR"})
+                return
+
+            deduped = _deduplicate_price_rows(hist_res["records"])
+            trend = compute_historical_price_trend(deduped) if crop_id else None
+            avg_modal, agg_method, arrival_total = _aggregate_modal_prices(deduped)
+            clean_records = [
+                {
+                    "state": r.get("state", "Maharashtra"),
+                    "district": r.get("district", district),
+                    "market": r.get("market_name"),
+                    "cropId": r.get("crop_id"),
+                    "commodityName": r.get("commodity_name") or r.get("crop_id"),
+                    "variety": r.get("variety") or "FAQ",
+                    "observationDate": r.get("_obs_iso") or r.get("observation_date") or r.get("latest_date"),
+                    "minPrice": r.get("min_price"),
+                    "maxPrice": r.get("max_price"),
+                    "modalPrice": r.get("modal_price"),
+                    "arrivalQuantity": r.get("arrival_quantity"),
+                    "priceUnit": r.get("price_unit") or "INR/Quintal",
+                    "dataSource": r.get("data_source"),
+                    "provenanceType": r.get("provenance_type") or "cached_db",
+                    "retrievedAt": r.get("retrieved_at"),
+                }
+                for r in deduped
+            ]
+            clean_records.sort(key=lambda x: (x.get("observationDate") or "", x.get("market") or ""), reverse=True)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "district": district,
+                    "cropId": crop_id,
+                    "dateStatus": hist_res["date_status"],
+                    "message": hist_res["message"],
+                    "requestedDate": hist_res.get("requested_date"),
+                    "startDate": hist_res.get("start_date"),
+                    "endDate": hist_res.get("end_date"),
+                    "avgModal": avg_modal,
+                    "aggregationMethod": agg_method,
+                    "arrivalQuantityTotal": arrival_total,
+                    "trend": trend,
+                    "records": clean_records,
+                    "count": len(clean_records),
+                    "sync": hist_res["sync"],
+                },
+            )
+            return
+
+        if path.startswith("/api/market/"):
+            district = normalize_location_name(unquote(path[len("/api/market/"):]))
+            if not district or len(district) > 100:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
+                return
+            qs = parse_qs(parsed.query)
+            crop_filter = (qs.get("crop") or qs.get("crop_id") or [None])[0]
+            market_filter = (qs.get("market") or [None])[0]
+            target_date = (qs.get("date") or [None])[0]
+            start_date = (qs.get("start_date") or [None])[0]
+            end_date = (qs.get("end_date") or [None])[0]
+            state = (qs.get("state") or [None])[0]
+            refresh = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                crop_rows = conn.execute("SELECT * FROM crops").fetchall()
+                crops_by_id = {r["crop_id"]: dict(r) for r in crop_rows}
+            finally:
+                conn.close()
+
+            try:
+                hist_res = self.server.mandi_service.query_history(
+                    district=district,
+                    crop_id=crop_filter.strip().lower() if crop_filter else None,
+                    market=market_filter,
+                    target_date=target_date,
+                    start_date=start_date,
+                    end_date=end_date,
+                    state=state,
+                    refresh=refresh,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "VALIDATION_ERROR"})
+                return
+
+            if hist_res["date_status"] == "unavailable_for_date":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "district": district,
+                        "dateStatus": "unavailable_for_date",
+                        "message": "Price data unavailable for this date.",
+                        "requestedDate": hist_res.get("requested_date"),
+                        "markets": {},
+                        "sync": hist_res["sync"],
+                    },
+                )
+                return
+
+            grouped: Dict[str, list] = {}
+            for r in hist_res["records"]:
+                grouped.setdefault(r["crop_id"], []).append(r)
+
+            market_map: Dict[str, Any] = {}
+            for cid, rows_for_crop in grouped.items():
+                crop_obj = crops_by_id.get(cid)
+                if not crop_obj:
+                    continue
+                scored = score_market(
+                    crop=crop_obj,
+                    district=district,
+                    price_rows=rows_for_crop,
+                    normalized_acres=1.0,
+                    historical_rows=rows_for_crop,
+                )
+                mi = scored["market_info"]
+                market_map[cid] = {
+                    "cropId": cid,
+                    "status": mi["status"],
+                    "activePriceSource": mi["activePriceSource"],
+                    "latestDate": mi["latestDate"],
+                    "observationDate": mi["observationDate"],
+                    "retrievedAt": mi["retrievedAt"],
+                    "priceAgeDays": mi["priceAgeDays"],
+                    "freshnessStatus": mi["freshnessStatus"],
+                    "isStale": mi["isStale"],
+                    "provenanceType": mi["provenanceType"],
+                    "dataSource": mi["dataSource"],
+                    "priceUnit": mi["priceUnit"],
+                    "aggregationMethod": mi["aggregationMethod"],
+                    "arrivalQuantityTotal": mi["arrivalQuantityTotal"],
+                    "priceTrendPct": mi["priceTrendPct"],
+                    "trendStatus": mi["trendStatus"],
+                    "trendDirection": mi["trendDirection"],
+                    "trendDetails": mi["trendDetails"],
+                    "mspPrice": mi["mspPrice"],
+                    "priceVsMspPct": mi["priceVsMspPct"],
+                    "avgModal": round(mi["avgModal"]) if mi["avgModal"] is not None else None,
+                    "minModal": round(mi["minModal"]) if mi["minModal"] is not None else None,
+                    "maxModal": round(mi["maxModal"]) if mi["maxModal"] is not None else None,
+                    "markets": mi["markets"],
+                    "marketCount": len(mi["markets"]),
+                    "sourceLabel_en": mi["sourceLabel_en"],
+                    "sourceLabel_mr": mi["sourceLabel_mr"],
+                }
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "district": district,
+                    "dateStatus": hist_res["date_status"],
+                    "message": hist_res["message"],
+                    "markets": market_map,
+                    "sync": hist_res["sync"],
+                },
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found", "code": "NOT_FOUND"})
+
+    def do_POST(self) -> None:
+        if not self._check_rate_limit():
+            return
+        try:
+            self._handle_post()
+        except PayloadTooLargeError as exc:
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": str(exc), "code": "PAYLOAD_TOO_LARGE"},
+                extra_headers={"Connection": "close"},
+            )
+        except LocationValidationError as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": str(exc), "code": "INVALID_LOCATION"},
+            )
+        except ValueError as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": str(exc), "code": "VALIDATION_ERROR"},
+            )
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "Database is unavailable or uninitialized", "code": "DATABASE_UNAVAILABLE"},
+            )
+        except Exception:
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "Internal server error", "code": "INTERNAL_ERROR"},
+            )
+
+    def _handle_post(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+
+        try:
+            body = self._read_json_body()
+        except PayloadTooLargeError:
+            raise
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Invalid JSON request body", "code": "INVALID_JSON"},
+            )
+            return
+
+        if not isinstance(body, dict):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Request body must be a JSON object", "code": "VALIDATION_ERROR"},
+            )
+            return
+
+        if path == "/api/auth/farmer-session":
+            token = secrets.token_urlsafe(32)
+            self._send_json(
+                HTTPStatus.OK,
+                {"token": token, "token_type": "Bearer"},
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if path == "/api/recommendations":
+            params, err = parse_recommendation_request(body)
+            if err or not params:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": err or "Invalid parameters", "code": "VALIDATION_ERROR"},
+                )
+                return
+            try:
+                result = self.server.engine.recommend(**params)
+            except LocationValidationError as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": str(exc),
+                        "code": "INVALID_LOCATION",
+                        "district": params.get("district"),
+                        "tehsil": params.get("tehsil"),
+                    },
+                )
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if path == "/api/soil-gap":
+            raw_lab = body.get("soil_lab_data") or body.get("soilLabData") or body
+            val = validate_soil_lab_inputs(raw_lab)
+            if not val["isValid"]:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "error": next(iter(val["errors"].values())),
+                        "code": "VALIDATION_ERROR",
+                        "validation": val,
+                    },
+                )
+                return
+            district = normalize_location_name(body.get("district") or "Latur")
+            tehsil = normalize_location_name(body.get("tehsil") or "Ausa")
+            clean_record = normalize_soil_record(
+                raw_lab,
+                location={"district": district, "tehsil": tehsil} if (district or tehsil) else None,
+            )
+            gap = analyze_soil_health_gap(clean_record)
+            saved_id = None
+            issued_token = None
+            if body.get("save") and clean_record:
+                clean_vals = clean_record["values"]
+                profile_name = str(body.get("profile_name") or body.get("profileName") or f"{tehsil} Soil Report").strip()[:100]
+                caller_token = self._extract_auth_token()
+                if not caller_token:
+                    caller_token = secrets.token_urlsafe(32)
+                    issued_token = caller_token
+                owner_hash = self.server.hash_farmer_token(caller_token)
+
+                conn = get_connection(self.server.db_path, require_existing=True)
+                try:
+                    reg = self.server.engine._validate_and_fetch_region(conn, district, tehsil)
+                    rid = reg["region_id"]
+                    cur = conn.execute(
+                        """
+                        INSERT INTO soil_lab_reports
+                        (region_id, profile_name, ph, ec, ec_unit, organic_carbon, nitrogen, phosphorus, potassium,
+                         measurement_date, data_source, owner_token_hash, access_scope)
+                        VALUES (?, ?, ?, ?, 'dS/m at 25°C', ?, ?, ?, ?, ?, ?, ?, 'owner')
+                        """,
+                        (
+                            rid,
+                            profile_name,
+                            clean_vals.get("ph"),
+                            clean_vals.get("ec"),
+                            clean_vals.get("organic_carbon"),
+                            clean_vals.get("nitrogen"),
+                            clean_vals.get("phosphorus"),
+                            clean_vals.get("potassium"),
+                            clean_record.get("measurement_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                            clean_record.get("data_source") or "Farmer Soil Health Card",
+                            owner_hash,
+                        ),
+                    )
+                    conn.commit()
+                    saved_id = cur.lastrowid
+                finally:
+                    conn.close()
+            resp_payload: Dict[str, Any] = {
+                "soil_health_gap": gap,
+                "validation": val,
+                "saved_report_id": saved_id,
+            }
+            if issued_token is not None:
+                resp_payload["access_token"] = issued_token
+            self._send_json(
+                HTTPStatus.OK,
+                resp_payload,
+                extra_headers={"Cache-Control": "no-store"} if issued_token else None,
+            )
+            return
+
+        if path == "/api/market/refresh":
+            district = normalize_location_name(body.get("district") or "Latur")
+            if not district or len(district) > 100:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
+                return
+            conn_chk = get_connection(self.server.db_path, require_existing=True)
+            conn_chk.close()
+            sync_res = self.server.mandi_service.sync_live_prices(
+                district=district,
+                state=body.get("state"),
+                crop_id=body.get("crop_id") or body.get("cropId"),
+                market=body.get("market"),
+                target_date=body.get("date"),
+                start_date=body.get("start_date") or body.get("startDate"),
+                end_date=body.get("end_date") or body.get("endDate"),
+                force_refresh=True,
+            )
+            self._send_json(HTTPStatus.OK, {"district": district, "sync": sync_res})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found", "code": "NOT_FOUND"})
+
+
+def ensure_db_ready(db_path: str = DB_PATH) -> None:
+    ensure_database_initialized(db_path)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Hybrid Recommendation Engine Python API Server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=_env_int("PYTHON_API_PORT", 8001, min_val=1))
+    parser.add_argument("--db", default=DB_PATH)
+    args = parser.parse_args()
+
+    ensure_db_ready(args.db)
+    server = RecommendationHTTPServer((args.host, args.port), RecommendationHandler, db_path=args.db)
+    print(f"Hybrid Recommendation Python API running at http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
