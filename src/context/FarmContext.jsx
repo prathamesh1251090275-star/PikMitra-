@@ -77,7 +77,7 @@ export function FarmProvider({ children }) {
   const [backendMeta, setBackendMeta] = useState(null);
   const [lastSyncedInputsKey, setLastSyncedInputsKey] = useState('');
   const [districtMandi, setDistrictMandi] = useState({});
-  const [marketMeta, setMarketMeta] = useState({ dateStatus: 'loading', sync: null, message: null });
+  const [marketMeta, setMarketMeta] = useState({ dateStatus: 'loading', sync: null, apiStatus: null, message: null });
   const [loadingRecommendations, setLoadingRecommendations] = useState(true);
   const [recommendationError, setRecommendationError] = useState(null);
   const [isOfflineDemo, setIsOfflineDemo] = useState(false);
@@ -228,7 +228,11 @@ export function FarmProvider({ children }) {
 
   // Fetch district mandi prices from Python API (no static fake fallback)
   const fetchDistrictMarket = useCallback(async (targetDistrict = district, opts = {}, signal) => {
-    const isDefaultSummary = !opts.cropId && !opts.date && !opts.startDate && !opts.endDate && targetDistrict === district;
+    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
+    if (!cleanDistrict) {
+      throw new Error('District is required to fetch mandi prices');
+    }
+    const isDefaultSummary = !opts.cropId && !opts.date && !opts.startDate && !opts.endDate && cleanDistrict === district;
     const marketSeq = isDefaultSummary ? marketRequestSeqRef.current.next() : null;
 
     const qs = new URLSearchParams();
@@ -239,7 +243,7 @@ export function FarmProvider({ children }) {
     if (opts.refresh) qs.set('refresh', '1');
     const queryStr = qs.toString() ? `?${qs.toString()}` : '';
     try {
-      const res = await fetch(`/api/market/${encodeURIComponent(targetDistrict)}${queryStr}`, { signal });
+      const res = await fetch(`/api/market/${encodeURIComponent(cleanDistrict)}${queryStr}`, { signal });
       const data = await res.json().catch(() => null);
       if (res.ok && data) {
         if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
@@ -247,6 +251,7 @@ export function FarmProvider({ children }) {
           setMarketMeta({
             dateStatus: data.dateStatus || 'available',
             sync: data.sync || null,
+            apiStatus: data.apiStatus || null,
             message: data.message || null,
           });
         }
@@ -254,14 +259,14 @@ export function FarmProvider({ children }) {
       }
       if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
         setDistrictMandi({});
-        setMarketMeta({ dateStatus: 'unavailable', sync: null, message: data?.error || 'Market API unavailable' });
+        setMarketMeta({ dateStatus: 'unavailable', sync: null, apiStatus: null, message: data?.error || 'Market API unavailable' });
       }
       return data;
     } catch (err) {
       if (err?.name === 'AbortError') return null;
       if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
         setDistrictMandi({});
-        setMarketMeta({ dateStatus: 'unavailable', sync: null, message: 'Market API unavailable' });
+        setMarketMeta({ dateStatus: 'unavailable', sync: null, apiStatus: null, message: 'Market API unavailable' });
       }
       return null;
     }
@@ -275,15 +280,20 @@ export function FarmProvider({ children }) {
     startDate = null,
     endDate = null,
     refresh = false,
+    signal = undefined,
   } = {}) => {
-    const qs = new URLSearchParams({ district: targetDistrict });
+    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
+    if (!cleanDistrict) {
+      throw new Error('District is required for mandi history lookup');
+    }
+    const qs = new URLSearchParams({ district: cleanDistrict });
     if (cropId) qs.set('crop', cropId);
     if (market) qs.set('market', market);
     if (date) qs.set('date', date);
     if (startDate) qs.set('start_date', startDate);
     if (endDate) qs.set('end_date', endDate);
     if (refresh) qs.set('refresh', '1');
-    const res = await fetch(`/api/market/history?${qs.toString()}`);
+    const res = await fetch(`/api/market/history?${qs.toString()}`, { signal });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
@@ -295,17 +305,30 @@ export function FarmProvider({ children }) {
     targetDistrict = district,
     cropId = null,
     date = null,
+    startDate = null,
+    endDate = null,
   } = {}) => {
+    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
+    if (!cleanDistrict) {
+      throw new Error('District is required to refresh mandi prices');
+    }
     const res = await fetch('/api/market/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ district: targetDistrict, crop_id: cropId, date }),
+      body: JSON.stringify({
+        district: cleanDistrict,
+        crop_id: cropId,
+        date,
+        start_date: startDate,
+        end_date: endDate,
+      }),
     });
     const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      await fetchDistrictMarket(targetDistrict);
-      await fetchRecommendations();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
     }
+    await fetchDistrictMarket(cleanDistrict);
+    await fetchRecommendations();
     return data;
   }, [district, fetchDistrictMarket, fetchRecommendations]);
 

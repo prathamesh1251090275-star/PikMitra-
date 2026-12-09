@@ -4,6 +4,7 @@ import copy
 import os
 import tempfile
 import unittest
+from datetime import date, timedelta
 from unittest.mock import patch
 
 from latur_crop_project.config import DIVISION_MONTHLY_CLIMATE
@@ -255,6 +256,9 @@ class Agent5HybridConfidenceTestCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_fresh = os.path.join(tmp, "fresh_mkt.db")
             seed_database(db_fresh)
+            fresh_obs = date.today() - timedelta(days=2)
+            fresh_obs_iso = fresh_obs.strftime("%Y-%m-%d")
+            fresh_obs_dmy = fresh_obs.strftime("%d/%m/%Y")
             conn = get_connection(db_fresh)
             conn.execute("DELETE FROM price_data WHERE district = 'Latur' AND crop_id = 'soybean'")
             conn.execute("DELETE FROM mandi_price_history WHERE district = 'Latur' AND crop_id = 'soybean'")
@@ -263,9 +267,10 @@ class Agent5HybridConfidenceTestCase(unittest.TestCase):
                 INSERT INTO price_data
                 (state, district, crop_id, market_name, observation_date, latest_date,
                  min_price, max_price, modal_price, arrival_quantity, data_source, provenance_type)
-                VALUES ('Maharashtra', 'Latur', 'soybean', 'Latur APMC', '2026-11-30', '30/11/2026',
+                VALUES ('Maharashtra', 'Latur', 'soybean', 'Latur APMC', ?, ?,
                         5100, 5500, 5350, 300, 'AGMARKNET Live', 'live_api')
-                """
+                """,
+                (fresh_obs_iso, fresh_obs_dmy),
             )
             conn.commit()
             conn.close()

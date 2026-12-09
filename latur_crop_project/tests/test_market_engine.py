@@ -16,7 +16,11 @@ from latur_crop_project.api.main import RecommendationHandler, RecommendationHTT
 from latur_crop_project.db import get_connection, init_schema
 from latur_crop_project.init_db import seed_database
 from latur_crop_project.recommendation_engine.hybrid_engine import HybridRecommendationEngine
-from latur_crop_project.recommendation_engine.mandi_api import MandiPriceService
+from latur_crop_project.recommendation_engine.mandi_api import (
+    _PROVIDER_COOLDOWNS,
+    MandiPriceService,
+    crop_id_from_commodity,
+)
 from latur_crop_project.recommendation_engine.market_scoring import (
     compute_historical_price_trend,
     score_market,
@@ -435,6 +439,277 @@ class MarketEngineTestCase(unittest.TestCase):
             batch_res = score_all_regions(b_db)
             self.assertEqual(batch_res["regions_scored"], 3)
             self.assertGreater(batch_res["scores_saved"], 100)
+
+    def test_10_pagination_pipeline_separation_and_ambiguous_commodity_matching(self):
+        # 1. Commodity mapping prevents false-positive substring collisions
+        self.assertIsNone(crop_id_from_commodity("Horse Gram"))
+        self.assertIsNone(crop_id_from_commodity("Horsegram (Kulthi)"))
+        self.assertEqual(crop_id_from_commodity("Sweet Orange"), "mosambi")
+        self.assertEqual(crop_id_from_commodity("Mosambi"), "mosambi")
+        self.assertEqual(crop_id_from_commodity("Bhindi(Ladies Finger)"), "bhendi")
+        self.assertEqual(crop_id_from_commodity("Okra"), "bhendi")
+        self.assertEqual(crop_id_from_commodity("Soyabean"), "soybean")
+        self.assertEqual(crop_id_from_commodity("Jowar(Sorghum)"), "jowar")
+        self.assertEqual(crop_id_from_commodity("Tur(Arhar)"), "tur")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "paging.db")
+            seed_database(db_path)
+
+            offsets_seen = []
+            urls_called = []
+
+            def paged_transport(url, method="GET", headers=None, body=None, timeout=8.0):
+                urls_called.append(url)
+                if "api.data.gov.in" in url:
+                    from urllib.parse import parse_qs, urlparse
+                    q = parse_qs(urlparse(url).query)
+                    offset = int(q.get("offset", ["0"])[0])
+                    offsets_seen.append(offset)
+                    if offset == 0:
+                        records = [
+                            {
+                                "state": "Maharashtra",
+                                "district": "Latur",
+                                "market": f"APMC M{i}",
+                                "commodity": "Soyabean",
+                                "arrival_date": "01/12/2026",
+                                "min_price": "5000",
+                                "max_price": "5400",
+                                "modal_price": "5200",
+                            }
+                            for i in range(200)
+                        ]
+                        return 200, json.dumps({"status": "ok", "records": records})
+                    records = [
+                        {
+                            "state": "Maharashtra",
+                            "district": "Latur",
+                            "market": f"APMC Extra{i}",
+                            "commodity": "Soyabean",
+                            "arrival_date": "01/12/2026",
+                            "min_price": "5050",
+                            "max_price": "5450",
+                            "modal_price": "5250",
+                        }
+                        for i in range(15)
+                    ]
+                    return 200, json.dumps({"status": "ok", "records": records})
+                return 404, "{}"
+
+            svc = MandiPriceService(db_path=db_path, transport=paged_transport)
+            # 2. Multi-page data.gov.in fetches offset=0 and offset=200 (215 records total)
+            with patch.dict(os.environ, {"DATA_GOV_IN_API_KEY": "secret-key", "CEDA_AGMARKNET_API_KEY": ""}, clear=False):
+                rows = svc._fetch_from_data_gov_in(district="Latur", state="Maharashtra")
+                self.assertEqual(offsets_seen, [0, 200])
+                self.assertEqual(len(rows), 215)
+
+                # 3. Historical range query MUST NOT substitute data.gov.in when CEDA key is missing
+                urls_before = len(urls_called)
+                range_sync = svc.sync_live_prices(
+                    district="Latur",
+                    crop_id="soybean",
+                    start_date="2026-09-01",
+                    end_date="2026-10-01",
+                    force_refresh=True,
+                )
+                self.assertEqual(range_sync["pipeline"], "historical_range")
+                self.assertEqual(range_sync["status"], "historical_api_not_configured")
+                self.assertEqual(range_sync["source_used"], "cached_db")
+                self.assertEqual(len(urls_called), urls_before)
+
+    def test_11_unified_price_data_fallback_trend_decoupling_and_strict_district_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "fallback_trend.db")
+            seed_database(db_path)
+
+            # A. price_data dated fallback works under date filters; undated rows excluded from dated lookups
+            conn = get_connection(db_path)
+            conn.execute("DELETE FROM mandi_price_history")
+            conn.execute("DELETE FROM price_data")
+            conn.execute(
+                """
+                INSERT INTO price_data
+                (district, crop_id, market_name, observation_date, latest_date, min_price, max_price, modal_price, provenance_type, data_source)
+                VALUES ('Latur', 'soybean', 'APMC Latur', '2026-10-10', '10/10/2026', 4900, 5300, 5150, 'cached_db', 'Agmarknet APMC')
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO price_data
+                (district, crop_id, market_name, observation_date, latest_date, min_price, max_price, modal_price, provenance_type, data_source)
+                VALUES ('Latur', 'tur', 'APMC Latur', NULL, NULL, 6800, 7200, 7000, 'cached_db', 'Agmarknet APMC')
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            svc = MandiPriceService(db_path=db_path)
+            with patch.dict(os.environ, {"DATA_GOV_IN_API_KEY": "", "CEDA_AGMARKNET_API_KEY": ""}, clear=False):
+                exact_hit = svc.query_history(district="Latur", crop_id="soybean", target_date="2026-10-10")
+                self.assertEqual(exact_hit["date_status"], "available")
+                self.assertEqual(len(exact_hit["records"]), 1)
+                self.assertEqual(exact_hit["records"][0]["modal_price"], 5150.0)
+
+                exact_miss = svc.query_history(district="Latur", crop_id="soybean", target_date="2026-10-11")
+                self.assertEqual(exact_miss["date_status"], "unavailable_for_date")
+                self.assertEqual(exact_miss["records"], [])
+
+                undated_miss = svc.query_history(district="Latur", crop_id="tur", target_date="2026-10-10")
+                self.assertEqual(undated_miss["date_status"], "unavailable_for_date")
+
+            # B. Seed multi-window history for decoupled 90d trend when display filters select 1 exact date
+            conn = get_connection(db_path)
+            conn.execute("DELETE FROM price_data WHERE district = 'Latur' AND crop_id = 'soybean'")
+            conn.execute("DELETE FROM mandi_price_history WHERE district = 'Latur' AND crop_id = 'soybean'")
+            anchor = date(2026, 12, 1)
+            for days_ago, modal in [(130, 4800), (110, 5000), (20, 5300), (0, 5500)]:
+                obs_iso = (anchor - timedelta(days=days_ago)).isoformat()
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO mandi_price_history
+                    (district, crop_id, market_name, canonical_market_name, observation_date,
+                     min_price, max_price, modal_price, data_source, provenance_type)
+                    VALUES ('Latur', 'soybean', 'APMC Latur', 'latur', ?, ?, ?, ?, 'Agmarknet APMC (Seeded Snapshot)', 'cached_db')
+                    """,
+                    (obs_iso, modal - 200, modal + 200, modal),
+                )
+            conn.commit()
+            conn.close()
+
+            server = RecommendationHTTPServer(("127.0.0.1", 0), RecommendationHandler, db_path=db_path, mandi_service=svc)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. Exact-date filter returns 1 display record, yet computes 90d trend from unfiltered history!
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/market/history?district=Latur&crop=soybean&date={anchor.isoformat()}"
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    h_json = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(h_json["count"], 1)
+                    self.assertEqual(h_json["trend"]["trendStatus"], "computed")
+                    self.assertEqual(h_json["trend"]["priceTrendPct"], 10.2)
+                    self.assertTrue(h_json["records"][0]["isSeeded"])
+                    self.assertEqual(h_json["records"][0]["originType"], "seeded")
+                    self.assertIn("freshnessStatus", h_json["records"][0])
+                    self.assertIn("priceAgeDays", h_json["records"][0])
+                    self.assertIn("apiStatus", h_json)
+
+                # 2. /api/market/Latur with exact date also retains decoupled 90d trend
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/market/Latur?crop=soybean&date={anchor.isoformat()}"
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    m_json = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(m_json["markets"]["soybean"]["trendStatus"], "computed")
+                    self.assertEqual(m_json["markets"]["soybean"]["priceTrendPct"], 10.2)
+                    self.assertTrue(m_json["markets"]["soybean"]["isSeeded"])
+
+                # 3. Missing or invalid district MUST return HTTP 400 (never silently default to Latur)
+                for bad_url in [
+                    f"http://127.0.0.1:{port}/api/market/history",
+                    f"http://127.0.0.1:{port}/api/market/history?district=InvalidDistrictXYZ",
+                    f"http://127.0.0.1:{port}/api/market/InvalidDistrictXYZ",
+                ]:
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_url)
+                    self.assertEqual(ctx.exception.code, 400)
+
+                for bad_body in [{}, {"district": "InvalidDistrictXYZ"}]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/market/refresh",
+                        data=json.dumps(bad_body).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(ctx.exception.code, 400)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_12_rate_limit_429_and_unreachable_stop_retries_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "ratelimit.db")
+            seed_database(db_path)
+
+            # 1. Mocked HTTP 429 via transport must fail fast on attempt #1 (ZERO retries, ZERO extra alias calls)
+            ceda_calls = {"count": 0}
+
+            def rate_limit_transport(url, method="GET", headers=None, body=None, timeout=8.0):
+                ceda_calls["count"] += 1
+                return 429, json.dumps({"error": "Too Many Requests"})
+
+            svc = MandiPriceService(db_path=db_path, transport=rate_limit_transport)
+            with patch.dict(os.environ, {"CEDA_AGMARKNET_API_KEY": "ceda-key", "DATA_GOV_IN_API_KEY": ""}, clear=False):
+                # 'cotton' has multiple aliases ('Cotton', 'Kapas', ...); loop MUST abort immediately on first 429
+                res = svc.sync_live_prices(
+                    district="Latur",
+                    crop_id="cotton",
+                    start_date="2026-09-09",
+                    end_date="2026-12-08",
+                    force_refresh=True,
+                )
+                self.assertEqual(ceda_calls["count"], 1)
+                self.assertEqual(res["status"], "api_error_fallback")
+                self.assertEqual(res["error_code"], "rate_limited")
+                self.assertEqual(res["retry_after_seconds"], 120)
+
+            # 2. Connection refused (URLError Errno 111) stops immediately with upstream_unreachable
+            unreachable_calls = {"count": 0}
+
+            def refused_transport(url, method="GET", headers=None, body=None, timeout=8.0):
+                unreachable_calls["count"] += 1
+                raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+            svc_refused = MandiPriceService(db_path=db_path, transport=refused_transport)
+            with patch.dict(os.environ, {"DATA_GOV_IN_API_KEY": "dg-key", "CEDA_AGMARKNET_API_KEY": ""}, clear=False):
+                res_refused = svc_refused.sync_live_prices(district="Latur", crop_id="cotton", force_refresh=True)
+                self.assertEqual(unreachable_calls["count"], 1)
+                self.assertEqual(res_refused["status"], "api_error_fallback")
+                self.assertEqual(res_refused["error_code"], "upstream_unreachable")
+
+            # 3. Real-mode (transport=None) activates in-process cooldown on HTTP 429 and skips subsequent network calls
+            _PROVIDER_COOLDOWNS.clear()
+            urlopen_calls = {"count": 0}
+
+            def fake_urlopen(req, timeout=8.0):
+                urlopen_calls["count"] += 1
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    429,
+                    "Too Many Requests",
+                    hdrs={"Retry-After": "180"},
+                    fp=None,
+                )
+
+            try:
+                svc_live = MandiPriceService(db_path=db_path, transport=None)
+                with patch.dict(os.environ, {"CEDA_AGMARKNET_API_KEY": "ceda-key", "DATA_GOV_IN_API_KEY": ""}, clear=False):
+                    with patch("latur_crop_project.recommendation_engine.mandi_api.urllib.request.urlopen", side_effect=fake_urlopen):
+                        first = svc_live.sync_live_prices(
+                            district="Latur",
+                            crop_id="soybean",
+                            start_date="2026-09-09",
+                            end_date="2026-12-08",
+                            force_refresh=True,
+                        )
+                        self.assertEqual(urlopen_calls["count"], 1)
+                        self.assertEqual(first["error_code"], "rate_limited")
+                        self.assertEqual(first["retry_after_seconds"], 180)
+
+                        # Subsequent passive AND forced requests stay cooled down without touching urlopen
+                        second = svc_live.sync_live_prices(district="Latur", crop_id="gram", force_refresh=True)
+                        self.assertEqual(urlopen_calls["count"], 1)
+                        self.assertFalse(second["attempted"])
+                        self.assertEqual(second["error_code"], "rate_limited")
+                        self.assertIn("paused", second["fallback_reason"])
+            finally:
+                _PROVIDER_COOLDOWNS.clear()
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ import CheckCrop from '../pages/CheckCrop.jsx';
 import CropDetails from '../pages/CropDetails.jsx';
 import Compare from '../pages/Compare.jsx';
 import FindCropForm from '../pages/FindCropForm.jsx';
+import Market from '../pages/Market.jsx';
 import RadialGauge from '../components/RadialGauge.jsx';
 
 function makeTranslator(lang = 'en') {
@@ -623,4 +624,144 @@ test('8. Backend object contracts (critical_constraints & economic_potential) an
   assert.doesNotMatch(detailsHtml, /\[object Object\]/);
   assert.match(detailsHtml, /High water-demand crop is unsuitable without supplemental irrigation/);
 });
+
+test('9. Market page distinguishes seeded snapshots from live API, displays API config status, freshness age, and bilingual preset filters', () => {
+  const seededMarketMap = {
+    soybean: {
+      cropId: 'soybean',
+      avgModal: 4950,
+      minModal: 4700,
+      maxModal: 5150,
+      mspPrice: 4892,
+      observationDate: '2026-09-02',
+      retrievedAt: '2026-09-02T09:00:00Z',
+      freshnessStatus: 'stale',
+      priceAgeDays: 96,
+      isStale: true,
+      provenanceType: 'cached_db',
+      originType: 'seeded',
+      isSeeded: true,
+      dataSource: 'Agmarknet APMC (Seeded Snapshot)',
+    },
+  };
+  const notConfiguredMeta = {
+    dateStatus: 'available',
+    sync: {
+      status: 'api_not_configured',
+      source_used: 'cached_db',
+      pipeline: 'current_or_date',
+      provider: null,
+    },
+    apiStatus: {
+      configuredProviders: [],
+      isConnected: false,
+      status: 'api_not_configured',
+      hasSeededRecords: true,
+    },
+    message: null,
+  };
+
+  const enHtml = renderToStaticMarkup(
+    <FarmContext.Provider
+      value={makeContextValue({
+        lang: 'en',
+        districtMandi: seededMarketMap,
+        marketMeta: notConfiguredMeta,
+      })}
+    >
+      <MemoryRouter initialEntries={['/market']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(enHtml, /data-testid="market-api-status-banner"/);
+  assert.match(enHtml, /Live API Keys Not Configured/);
+  assert.match(enHtml, /Seeded Snapshot \(Not Live API\)/);
+  assert.match(enHtml, /96d old/);
+  assert.match(enHtml, /Observation Date: 2026-09-02/);
+  assert.match(enHtml, /Server Synced: 2026-09-02/);
+  assert.match(enHtml, /180d/);
+  assert.doesNotMatch(enHtml, /Live External API/);
+
+  const mrHtml = renderToStaticMarkup(
+    <FarmContext.Provider
+      value={makeContextValue({
+        lang: 'mr',
+        districtMandi: seededMarketMap,
+        marketMeta: notConfiguredMeta,
+      })}
+    >
+      <MemoryRouter initialEntries={['/market']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(mrHtml, /नमुना ऐतिहासिक नोंद \(थेट API नाही\)/);
+  assert.match(mrHtml, /थेट API की सेट नाही/);
+  assert.match(mrHtml, /१८० दिवस/);
+});
+
+test('10. Market page shows user-friendly rate_limited, upstream_unreachable, and not_configured banners in English & Marathi without leaking raw errors', () => {
+  const rateLimitedMeta = {
+    dateStatus: 'available',
+    sync: {
+      status: 'api_error_fallback',
+      error_code: 'rate_limited',
+      retry_after_seconds: 120,
+      source_used: 'cached_db',
+      fallback_reason: 'CEDA: HTTP Error 429: Too Many Requests; data.gov.in: [Errno 111] Connection refused',
+    },
+    apiStatus: { configuredProviders: ['ceda_agmarknet'], isConnected: false, status: 'error_fallback' },
+  };
+
+  const enRateHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: rateLimitedMeta })}>
+      <MemoryRouter initialEntries={['/market?crop=cotton']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(enRateHtml, /rate limit reached \(HTTP 429\)/);
+  assert.match(enRateHtml, /~120s/);
+  assert.doesNotMatch(enRateHtml, /Errno 111/);
+
+  const mrRateHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'mr', marketMeta: rateLimitedMeta })}>
+      <MemoryRouter initialEntries={['/market?crop=cotton']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(mrRateHtml, /तात्पुरती मर्यादा आली आहे/);
+  assert.doesNotMatch(mrRateHtml, /Errno 111/);
+
+  const notConfiguredBackendStatusMeta = {
+    dateStatus: 'available',
+    sync: { status: 'not_configured', error_code: 'api_not_configured', source_used: 'cached_db' },
+    apiStatus: { configuredProviders: [], isConnected: false, status: 'not_configured' },
+  };
+  const notCfgHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: notConfiguredBackendStatusMeta })}>
+      <MemoryRouter initialEntries={['/market']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(notCfgHtml, /Live API Keys Not Configured/);
+
+  const unreachableMeta = {
+    dateStatus: 'available',
+    sync: { status: 'api_error_fallback', error_code: 'upstream_unreachable', source_used: 'cached_db' },
+    apiStatus: { configuredProviders: ['data_gov_in'], isConnected: false, status: 'error_fallback' },
+  };
+  const unreachHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: unreachableMeta })}>
+      <MemoryRouter initialEntries={['/market']}>
+        <Market />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(unreachHtml, /temporarily unreachable/);
+});
+
 

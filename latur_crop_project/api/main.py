@@ -24,7 +24,12 @@ from ..recommendation_engine.hybrid_engine import (
     LocationValidationError,
     normalize_location_name,
 )
-from ..recommendation_engine.mandi_api import MandiPriceService
+from ..recommendation_engine.mandi_api import (
+    MandiPriceService,
+    classify_record_origin,
+    compute_record_freshness,
+    parse_market_date,
+)
 from ..recommendation_engine.market_scoring import (
     _aggregate_modal_prices,
     _deduplicate_price_rows,
@@ -206,6 +211,17 @@ class RecommendationHandler(BaseHTTPRequestHandler):
         if not configured or not token:
             return False
         return hmac.compare_digest(token, configured)
+
+    @staticmethod
+    def _resolve_valid_district(conn: sqlite3.Connection, raw_district: Any) -> Optional[str]:
+        norm = normalize_location_name(raw_district)
+        if not norm or len(norm) > 100:
+            return None
+        row = conn.execute(
+            "SELECT district FROM regions WHERE LOWER(district) = LOWER(?) LIMIT 1",
+            (norm,),
+        ).fetchone()
+        return str(row["district"]) if row else None
 
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         raw_len = self.headers.get("Content-Length")
@@ -435,11 +451,29 @@ class RecommendationHandler(BaseHTTPRequestHandler):
 
         if path == "/api/market/history":
             qs = parse_qs(parsed.query)
-            district = normalize_location_name((qs.get("district") or ["Latur"])[0])
-            if not district or len(district) > 100:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
+            raw_district = (qs.get("district") or [None])[0]
+            if not raw_district or not str(raw_district).strip():
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "district query parameter is required", "code": "VALIDATION_ERROR"},
+                )
                 return
+
+            conn_chk = get_connection(self.server.db_path, require_existing=True)
+            try:
+                district = self._resolve_valid_district(conn_chk, raw_district)
+            finally:
+                conn_chk.close()
+
+            if not district:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Unknown or invalid district '{normalize_location_name(raw_district)}'", "code": "INVALID_LOCATION"},
+                )
+                return
+
             crop_id = (qs.get("crop") or qs.get("crop_id") or [None])[0]
+            crop_id_norm = crop_id.strip().lower() if crop_id else None
             market = (qs.get("market") or [None])[0]
             target_date = (qs.get("date") or [None])[0]
             start_date = (qs.get("start_date") or [None])[0]
@@ -447,14 +481,10 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             state = (qs.get("state") or [None])[0]
             refresh = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
 
-            # Verify DB exists before querying
-            conn_chk = get_connection(self.server.db_path, require_existing=True)
-            conn_chk.close()
-
             try:
                 hist_res = self.server.mandi_service.query_history(
                     district=district,
-                    crop_id=crop_id.strip().lower() if crop_id else None,
+                    crop_id=crop_id_norm,
                     market=market,
                     target_date=target_date,
                     start_date=start_date,
@@ -467,34 +497,56 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                 return
 
             deduped = _deduplicate_price_rows(hist_res["records"])
-            trend = compute_historical_price_trend(deduped) if crop_id else None
+            trend = None
+            if crop_id_norm:
+                anchor_raw = hist_res.get("requested_date") or hist_res.get("end_date")
+                trend_rows = self.server.mandi_service.query_trend_rows(
+                    district=district,
+                    crop_id=crop_id_norm,
+                    market=market,
+                    anchor_date=anchor_raw,
+                )
+                anchor_d = parse_market_date(anchor_raw) if anchor_raw else None
+                trend = compute_historical_price_trend(trend_rows, anchor_date=anchor_d)
+
             avg_modal, agg_method, arrival_total = _aggregate_modal_prices(deduped)
-            clean_records = [
-                {
-                    "state": r.get("state", "Maharashtra"),
-                    "district": r.get("district", district),
-                    "market": r.get("market_name"),
-                    "cropId": r.get("crop_id"),
-                    "commodityName": r.get("commodity_name") or r.get("crop_id"),
-                    "variety": r.get("variety") or "FAQ",
-                    "observationDate": r.get("_obs_iso") or r.get("observation_date") or r.get("latest_date"),
-                    "minPrice": r.get("min_price"),
-                    "maxPrice": r.get("max_price"),
-                    "modalPrice": r.get("modal_price"),
-                    "arrivalQuantity": r.get("arrival_quantity"),
-                    "priceUnit": r.get("price_unit") or "INR/Quintal",
-                    "dataSource": r.get("data_source"),
-                    "provenanceType": r.get("provenance_type") or "cached_db",
-                    "retrievedAt": r.get("retrieved_at"),
-                }
-                for r in deduped
-            ]
+            clean_records = []
+            for r in deduped:
+                obs_iso = r.get("_obs_iso") or r.get("observation_date") or r.get("latest_date")
+                origin = classify_record_origin(r.get("data_source"), r.get("provenance_type"))
+                fresh = compute_record_freshness(obs_iso)
+                clean_records.append(
+                    {
+                        "state": r.get("state", "Maharashtra"),
+                        "district": r.get("district", district),
+                        "market": r.get("market_name"),
+                        "cropId": r.get("crop_id"),
+                        "commodityName": r.get("commodity_name") or r.get("crop_id"),
+                        "variety": r.get("variety") or "FAQ",
+                        "observationDate": obs_iso,
+                        "minPrice": r.get("min_price"),
+                        "maxPrice": r.get("max_price"),
+                        "modalPrice": r.get("modal_price"),
+                        "arrivalQuantity": r.get("arrival_quantity"),
+                        "priceUnit": r.get("price_unit") or "INR/Quintal",
+                        "dataSource": r.get("data_source"),
+                        "provenanceType": origin["provenanceType"],
+                        "originType": origin["originType"],
+                        "isSeeded": origin["isSeeded"],
+                        "priceAgeDays": fresh["priceAgeDays"],
+                        "freshnessStatus": fresh["freshnessStatus"],
+                        "isStale": fresh["isStale"],
+                        "retrievedAt": r.get("retrieved_at"),
+                    }
+                )
             clean_records.sort(key=lambda x: (x.get("observationDate") or "", x.get("market") or ""), reverse=True)
+            providers = self.server.mandi_service.configured_providers()
+            sync_info = hist_res["sync"]
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "district": district,
-                    "cropId": crop_id,
+                    "cropId": crop_id_norm,
                     "dateStatus": hist_res["date_status"],
                     "message": hist_res["message"],
                     "requestedDate": hist_res.get("requested_date"),
@@ -506,16 +558,34 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     "trend": trend,
                     "records": clean_records,
                     "count": len(clean_records),
-                    "sync": hist_res["sync"],
+                    "sync": sync_info,
+                    "apiStatus": {
+                        "configuredProviders": providers,
+                        "isConnected": sync_info.get("source_used") in ("live_api", "cached_api"),
+                        "status": sync_info.get("status"),
+                        "pipeline": sync_info.get("pipeline"),
+                        "hasSeededRecords": any(r["isSeeded"] for r in clean_records),
+                    },
                 },
             )
             return
 
         if path.startswith("/api/market/"):
-            district = normalize_location_name(unquote(path[len("/api/market/"):]))
-            if not district or len(district) > 100:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
-                return
+            raw_district = unquote(path[len("/api/market/"):])
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                district = self._resolve_valid_district(conn, raw_district)
+                if not district:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"Unknown or invalid district '{normalize_location_name(raw_district)}'", "code": "INVALID_LOCATION"},
+                    )
+                    return
+                crop_rows = conn.execute("SELECT * FROM crops").fetchall()
+                crops_by_id = {r["crop_id"]: dict(r) for r in crop_rows}
+            finally:
+                conn.close()
+
             qs = parse_qs(parsed.query)
             crop_filter = (qs.get("crop") or qs.get("crop_id") or [None])[0]
             market_filter = (qs.get("market") or [None])[0]
@@ -524,13 +594,6 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             end_date = (qs.get("end_date") or [None])[0]
             state = (qs.get("state") or [None])[0]
             refresh = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
-
-            conn = get_connection(self.server.db_path, require_existing=True)
-            try:
-                crop_rows = conn.execute("SELECT * FROM crops").fetchall()
-                crops_by_id = {r["crop_id"]: dict(r) for r in crop_rows}
-            finally:
-                conn.close()
 
             try:
                 hist_res = self.server.mandi_service.query_history(
@@ -547,6 +610,8 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "VALIDATION_ERROR"})
                 return
 
+            providers = self.server.mandi_service.configured_providers()
+            sync_info = hist_res["sync"]
             if hist_res["date_status"] == "unavailable_for_date":
                 self._send_json(
                     HTTPStatus.OK,
@@ -556,7 +621,13 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                         "message": "Price data unavailable for this date.",
                         "requestedDate": hist_res.get("requested_date"),
                         "markets": {},
-                        "sync": hist_res["sync"],
+                        "sync": sync_info,
+                        "apiStatus": {
+                            "configuredProviders": providers,
+                            "isConnected": sync_info.get("source_used") in ("live_api", "cached_api"),
+                            "status": sync_info.get("status"),
+                            "pipeline": sync_info.get("pipeline"),
+                        },
                     },
                 )
                 return
@@ -564,6 +635,19 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             grouped: Dict[str, list] = {}
             for r in hist_res["records"]:
                 grouped.setdefault(r["crop_id"], []).append(r)
+
+            is_date_filtered = bool(target_date or start_date or end_date)
+            trend_by_crop: Dict[str, list] = {}
+            if is_date_filtered:
+                anchor_raw = hist_res.get("requested_date") or hist_res.get("end_date")
+                all_trend_rows = self.server.mandi_service.query_trend_rows(
+                    district=district,
+                    crop_id=crop_filter.strip().lower() if crop_filter else None,
+                    market=market_filter,
+                    anchor_date=anchor_raw,
+                )
+                for tr in all_trend_rows:
+                    trend_by_crop.setdefault(tr["crop_id"], []).append(tr)
 
             market_map: Dict[str, Any] = {}
             for cid, rows_for_crop in grouped.items():
@@ -578,6 +662,15 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     historical_rows=rows_for_crop,
                 )
                 mi = scored["market_info"]
+                if is_date_filtered:
+                    anchor_raw = hist_res.get("requested_date") or hist_res.get("end_date")
+                    anchor_d = parse_market_date(anchor_raw) if anchor_raw else None
+                    sep_trend = compute_historical_price_trend(trend_by_crop.get(cid, []), anchor_date=anchor_d)
+                    mi["priceTrendPct"] = sep_trend["priceTrendPct"]
+                    mi["trendStatus"] = sep_trend["trendStatus"]
+                    mi["trendDirection"] = sep_trend["trendDirection"]
+                    mi["trendDetails"] = sep_trend
+
                 market_map[cid] = {
                     "cropId": cid,
                     "status": mi["status"],
@@ -589,6 +682,8 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     "freshnessStatus": mi["freshnessStatus"],
                     "isStale": mi["isStale"],
                     "provenanceType": mi["provenanceType"],
+                    "originType": mi["originType"],
+                    "isSeeded": mi["isSeeded"],
                     "dataSource": mi["dataSource"],
                     "priceUnit": mi["priceUnit"],
                     "aggregationMethod": mi["aggregationMethod"],
@@ -615,7 +710,14 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     "dateStatus": hist_res["date_status"],
                     "message": hist_res["message"],
                     "markets": market_map,
-                    "sync": hist_res["sync"],
+                    "sync": sync_info,
+                    "apiStatus": {
+                        "configuredProviders": providers,
+                        "isConnected": sync_info.get("source_used") in ("live_api", "cached_api"),
+                        "status": sync_info.get("status"),
+                        "pipeline": sync_info.get("pipeline"),
+                        "hasSeededRecords": any(v.get("isSeeded") for v in market_map.values()),
+                    },
                 },
             )
             return
@@ -628,6 +730,16 @@ class RecommendationHandler(BaseHTTPRequestHandler):
         try:
             self._handle_post()
         except PayloadTooLargeError as exc:
+            try:
+                raw_len = self.headers.get("Content-Length")
+                rem = min(int(raw_len), 1024 * 1024) if raw_len and raw_len.isdigit() else 0
+                while rem > 0:
+                    chunk = self.rfile.read(min(rem, 65536))
+                    if not chunk:
+                        break
+                    rem -= len(chunk)
+            except Exception:
+                pass
             self.close_connection = True
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -785,12 +897,21 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/market/refresh":
-            district = normalize_location_name(body.get("district") or "Latur")
-            if not district or len(district) > 100:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Valid district is required", "code": "VALIDATION_ERROR"})
+            raw_district = body.get("district")
+            if not raw_district or not str(raw_district).strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "district is required", "code": "VALIDATION_ERROR"})
                 return
             conn_chk = get_connection(self.server.db_path, require_existing=True)
-            conn_chk.close()
+            try:
+                district = self._resolve_valid_district(conn_chk, raw_district)
+            finally:
+                conn_chk.close()
+            if not district:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Unknown or invalid district '{normalize_location_name(raw_district)}'", "code": "INVALID_LOCATION"},
+                )
+                return
             sync_res = self.server.mandi_service.sync_live_prices(
                 district=district,
                 state=body.get("state"),

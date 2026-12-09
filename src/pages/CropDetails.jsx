@@ -583,14 +583,25 @@ export default function CropDetails() {
                       fontWeight: 700,
                       padding: '0.15rem 0.45rem',
                       borderRadius: '6px',
-                      background: mandi.provenanceType === 'live_api' ? '#E8F5E9' : '#ECEFF1',
-                      color: mandi.provenanceType === 'live_api' ? '#1B5E20' : '#37474F',
+                      background: mandi.isSeeded || mandi.originType === 'seeded'
+                        ? '#FFF3E0'
+                        : mandi.provenanceType === 'live_api'
+                          ? '#E8F5E9'
+                          : '#ECEFF1',
+                      color: mandi.isSeeded || mandi.originType === 'seeded'
+                        ? '#BF360C'
+                        : mandi.provenanceType === 'live_api'
+                          ? '#1B5E20'
+                          : '#37474F',
+                      border: mandi.isSeeded || mandi.originType === 'seeded' ? '1px solid #FFCC80' : 'none',
                     }}>
-                      {mandi.provenanceType === 'live_api'
-                        ? t('provenanceLiveApi')
-                        : mandi.provenanceType === 'cached_api'
-                          ? t('provenanceCachedApi')
-                          : t('provenanceCachedDb')}
+                      {mandi.isSeeded || mandi.originType === 'seeded'
+                        ? t('provenanceSeeded')
+                        : mandi.provenanceType === 'live_api'
+                          ? t('provenanceLiveApi')
+                          : mandi.provenanceType === 'cached_api'
+                            ? t('provenanceCachedApi')
+                            : t('provenanceCachedDb')}
                     </span>
                     {mandi.freshnessStatus && mandi.freshnessStatus !== 'unavailable' && (
                       <span style={{
@@ -606,6 +617,9 @@ export default function CropDetails() {
                           : mandi.freshnessStatus === 'aging'
                             ? t('freshnessAging')
                             : t('freshnessStale')}
+                        {mandi.priceAgeDays !== null && mandi.priceAgeDays !== undefined
+                          ? ` • ${t('priceAgeDaysLabel', { days: mandi.priceAgeDays })}`
+                          : ''}
                       </span>
                     )}
                   </div>
@@ -663,6 +677,11 @@ export default function CropDetails() {
                           : t('trendUnavailable')}
                       </strong>
                     </div>
+                    {(mandi.priceTrendPct === null || mandi.priceTrendPct === undefined) && (
+                      <p style={{ margin: '0.2rem 0 0.4rem 0', fontSize: '0.7rem', color: '#607D8B', lineHeight: 1.35 }}>
+                        {t('trendRequirementHint')}
+                      </p>
+                    )}
                   </>
                 ) : (
                   <div className="kv-row">
@@ -747,11 +766,20 @@ export default function CropDetails() {
               )}
 
               {!dateLookupLoading && dateLookupResult && dateLookupResult.records?.length > 0 && (
-                <div style={{ marginTop: '0.6rem' }}>
+                <div style={{ marginTop: '0.6rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                   {dateLookupResult.records.map((rec, i) => (
-                    <div key={i} className="mandi-market-row" style={{ fontSize: '0.78rem' }}>
-                      <span>{rec.market} ({rec.observationDate})</span>
-                      <strong>₹ {Math.round(rec.modalPrice).toLocaleString()}</strong>
+                    <div key={i} className="mandi-market-row" style={{ fontSize: '0.76rem', flexDirection: 'column', alignItems: 'flex-start', gap: '0.2rem', paddingBottom: '0.35rem', borderBottom: '1px solid #ECEFF1' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+                        <span><strong>{rec.market}</strong> ({rec.observationDate})</span>
+                        <strong>₹ {Math.round(rec.modalPrice).toLocaleString()}</strong>
+                      </div>
+                      <div style={{ fontSize: '0.66rem', color: '#607D8B' }}>
+                        {rec.isSeeded || rec.originType === 'seeded' ? t('provenanceSeeded') : rec.provenanceType === 'live_api' ? t('provenanceLiveApi') : t('provenanceCachedDb')}
+                        {rec.minPrice !== null && rec.minPrice !== undefined && rec.maxPrice !== null && rec.maxPrice !== undefined
+                          ? ` • ${t('minPriceLabel')} ₹${Math.round(rec.minPrice).toLocaleString()} – ${t('maxPriceLabel')} ₹${Math.round(rec.maxPrice).toLocaleString()}`
+                          : ''}
+                        {rec.retrievedAt ? ` • ${t('retrievedAtLabel')}: ${String(rec.retrievedAt).slice(0, 10)}` : ''}
+                      </div>
                     </div>
                   ))}
                 </div>

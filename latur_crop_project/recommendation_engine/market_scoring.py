@@ -6,7 +6,13 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import COVERAGE_RELIABILITY_FACTORS, MANDI_API_CONFIG
-from .mandi_api import canonicalize_market_name, clean_market_display_name, parse_market_date
+from .mandi_api import (
+    canonicalize_market_name,
+    classify_record_origin,
+    clean_market_display_name,
+    compute_record_freshness,
+    parse_market_date,
+)
 
 
 def _deduplicate_price_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -359,6 +365,8 @@ def score_market(
     markets: List[Dict[str, Any]] = []
     data_sources_used: List[str] = []
     provenance_type = "unavailable"
+    origin_type = "unavailable"
+    is_seeded = False
 
     if latest_rows:
         avg_modal, aggregation_method, arrival_qty_total = _aggregate_modal_prices(latest_rows)
@@ -381,51 +389,58 @@ def score_market(
             )
             latest_retrieved_at = ret_vals[0] if ret_vals else None
 
-            provs = {str(r.get("provenance_type") or "cached_db") for r in latest_rows}
-            if "live_api" in provs:
+            origins = [classify_record_origin(r.get("data_source"), r.get("provenance_type")) for r in latest_rows]
+            prov_set = {o["provenanceType"] for o in origins}
+            origin_set = {o["originType"] for o in origins}
+            if "live_api" in prov_set:
                 provenance_type = "live_api"
-            elif "cached_api" in provs:
+                origin_type = "live_api"
+            elif "cached_api" in prov_set:
                 provenance_type = "cached_api"
+                origin_type = "cached_api"
             else:
                 provenance_type = "cached_db"
+                if "seeded" in origin_set and len(origin_set) == 1:
+                    origin_type = "seeded"
+                    is_seeded = True
+                elif "historical_import" in origin_set:
+                    origin_type = "historical_import"
+                else:
+                    origin_type = "cached_db"
+                    is_seeded = "seeded" in origin_set
 
             data_sources_used = sorted({str(r.get("data_source") or "Agmarknet APMC") for r in latest_rows})
-            markets = [
-                {
-                    "market": r["market_name"],
-                    "modal": round(float(r["modal_price"]), 2),
-                    "minPrice": round(float(r["min_price"]), 2) if r.get("min_price") is not None else None,
-                    "maxPrice": round(float(r["max_price"]), 2) if r.get("max_price") is not None else None,
-                    "arrivalQuantity": round(float(r["arrival_quantity"]), 2) if r.get("arrival_quantity") is not None else None,
-                    "variety": r.get("variety") or "FAQ",
-                    "observationDate": r.get("_obs_iso") or r.get("latest_date"),
-                    "dataSource": r.get("data_source") or "Agmarknet APMC",
-                    "provenanceType": r.get("provenance_type") or "cached_db",
-                }
-                for r in sorted(latest_rows, key=lambda x: float(x["modal_price"]), reverse=True)
-            ]
+            markets = []
+            for r in sorted(latest_rows, key=lambda x: float(x["modal_price"]), reverse=True):
+                r_origin = classify_record_origin(r.get("data_source"), r.get("provenance_type"))
+                r_fresh = compute_record_freshness(r.get("_obs_iso") or r.get("observation_date") or r.get("latest_date"), reference_date=reference_date)
+                markets.append(
+                    {
+                        "market": r["market_name"],
+                        "modal": round(float(r["modal_price"]), 2),
+                        "minPrice": round(float(r["min_price"]), 2) if r.get("min_price") is not None else None,
+                        "maxPrice": round(float(r["max_price"]), 2) if r.get("max_price") is not None else None,
+                        "arrivalQuantity": round(float(r["arrival_quantity"]), 2) if r.get("arrival_quantity") is not None else None,
+                        "variety": r.get("variety") or "FAQ",
+                        "observationDate": r.get("_obs_iso") or r.get("latest_date"),
+                        "dataSource": r.get("data_source") or "Agmarknet APMC",
+                        "provenanceType": r_origin["provenanceType"],
+                        "originType": r_origin["originType"],
+                        "isSeeded": r_origin["isSeeded"],
+                        "freshnessStatus": r_fresh["freshnessStatus"],
+                        "priceAgeDays": r_fresh["priceAgeDays"],
+                    }
+                )
 
-    # Freshness classification (never label stale DB records as fresh/live!)
-    ref_d = reference_date or date.today()
-    fresh_days = int(MANDI_API_CONFIG["fresh_price_days"])
-    raw_stale = (os.environ.get("MANDI_PRICE_STALE_DAYS") or "").strip()
-    try:
-        stale_days = int(raw_stale) if raw_stale and raw_stale.lower() not in ("not used", "leave unset") else int(MANDI_API_CONFIG["stale_price_days"])
-    except ValueError:
-        stale_days = int(MANDI_API_CONFIG["stale_price_days"])
-
-    age_days: Optional[int] = None
-    freshness_status = "unavailable"
-    is_stale = False
-    if max_obs_date is not None and avg_modal is not None:
-        age_days = max(0, (ref_d - max_obs_date).days)
-        if age_days <= fresh_days:
-            freshness_status = "fresh"
-        elif age_days <= stale_days:
-            freshness_status = "aging"
-        else:
-            freshness_status = "stale"
-            is_stale = True
+    # Freshness classification (strictly from observation_date; never label stale/seeded DB records as fresh/live!)
+    fresh_info = (
+        compute_record_freshness(max_obs_date, reference_date=reference_date)
+        if (max_obs_date is not None and avg_modal is not None)
+        else {"priceAgeDays": None, "freshnessStatus": "unavailable", "isStale": False}
+    )
+    age_days: Optional[int] = fresh_info["priceAgeDays"]
+    freshness_status = fresh_info["freshnessStatus"]
+    is_stale = fresh_info["isStale"]
 
     # Historical 90d vs preceding 90d trend (only from dated observations)
     trend_info = compute_historical_price_trend(deduped_all, anchor_date=max_obs_date)
@@ -445,6 +460,11 @@ def score_market(
         if provenance_type == "live_api" and not is_stale:
             price_source_label_mr = f"{district} APMC थेट API भाव (₹{int(round(avg_modal))}/क्विं.)"
             price_source_label_en = f"Live API {district} APMC modal rate (₹{int(round(avg_modal))}/qtl)"
+        elif is_seeded:
+            age_txt_mr = f"{age_days} दिवस जुना, " if age_days is not None else ""
+            age_txt_en = f"{age_days}d old, " if age_days is not None else ""
+            price_source_label_mr = f"{district} APMC पूर्व-जतन ऐतिहासिक नमुना ({age_txt_mr}{latest_obs_iso or latest_date_display} • थेट API नाही)"
+            price_source_label_en = f"Seeded {district} APMC snapshot ({age_txt_en}{latest_obs_iso or latest_date_display} • not live API)"
         elif is_stale:
             price_source_label_mr = f"{district} APMC जतन केलेला भाव (जुना: {age_days} दिवस, {latest_obs_iso})"
             price_source_label_en = f"Cached {district} APMC rate (stale: {age_days}d old, {latest_obs_iso})"
@@ -456,6 +476,7 @@ def score_market(
         market_status = "msp_reference"
         active_price_source = "msp"
         provenance_type = "msp_reference"
+        origin_type = "msp_reference"
         freshness_status = "reference"
         price_source_label_mr = f"शासकीय हमीभाव MSP (₹{int(round(msp_price))}/क्विं.)"
         price_source_label_en = f"Government MSP floor price (₹{int(round(msp_price))}/qtl)"
@@ -656,6 +677,8 @@ def score_market(
         "freshnessStatus": freshness_status,
         "isStale": is_stale,
         "provenanceType": provenance_type,
+        "originType": origin_type,
+        "isSeeded": is_seeded,
         "dataSource": ", ".join(data_sources_used) if data_sources_used else ("Government MSP Schedule" if msp_price else None),
         "priceUnit": "INR/Quintal",
         "aggregationMethod": aggregation_method,
@@ -683,6 +706,8 @@ def score_market(
         "freshnessStatus": freshness_status,
         "isStale": is_stale,
         "provenanceType": provenance_type,
+        "originType": origin_type,
+        "isSeeded": is_seeded,
         "reliability": econ_reliability,
         "expectedProfitPerAcre": round(expected_profit),
         "roiPercent": roi_percent,

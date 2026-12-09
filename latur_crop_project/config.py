@@ -898,6 +898,8 @@ MANDI_API_CONFIG = {
     "stale_price_days": 30,
     "trend_window_days": 90,
     "trend_min_dates_per_period": 2,
+    "data_gov_in_page_limit": 200,
+    "data_gov_in_max_records": 1000,
 }
 
 # Mapping between internal crop_id and AGMARKNET / CEDA commodity names
@@ -938,8 +940,7 @@ CROP_COMMODITY_ALIASES = {
     "masoor": ["Lentil (Masur)(Whole)", "Masoor"],
     "cowpea": ["Cowpea(Veg)", "Cowpea (Lobia/Karamani)"],
     "chilli": ["Green Chilli", "Chilli Red"],
-    "bhendi": ["Bhindi(Ladies Finger)", "Ladies Finger", "Okra"],
-    "okra": ["Bhindi(Ladies Finger)", "Ladies Finger"],
+    "bhendi": ["Bhindi(Ladies Finger)", "Ladies Finger", "Okra", "Bhindi", "Bhendi"],
     "cabbage": ["Cabbage"],
     "cauliflower": ["Cauliflower"],
     "carrot": ["Carrot"],
