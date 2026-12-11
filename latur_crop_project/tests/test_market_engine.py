@@ -721,6 +721,62 @@ class MarketEngineTestCase(unittest.TestCase):
             finally:
                 _PROVIDER_COOLDOWNS.clear()
 
+    def test_13_frp_state_benchmarks_and_division_hub_fallback(self):
+        # 1. Sugarcane resolves to Statutory Govt FRP when APMC rows absent
+        cane = _sample_crop(
+            crop_id="sugarcane",
+            yield_per_acre_min=297.5,
+            yield_per_acre_max=402.5,
+            total_cost_min=45000.0,
+            total_cost_max=60000.0,
+            msp_price=None,
+            mandi_price_avg=3000.0,
+        )
+        res_cane = score_market(cane, "Latur", [])
+        self.assertEqual(res_cane["market_status"], "frp_reference")
+        self.assertEqual(res_cane["market_info"]["activePriceSource"], "frp")
+        self.assertEqual(res_cane["market_info"]["provenanceType"], "frp_reference")
+        self.assertEqual(res_cane["market_info"]["referencePrice"], 3000.0)
+        self.assertIsNotNone(res_cane["factor_score"])
+
+        # 2. Non-MSP horticulture (e.g., capsicum) resolves to MSAMB state benchmark when APMC rows absent
+        capsicum = _sample_crop(
+            crop_id="capsicum",
+            yield_per_acre_min=10.0,
+            yield_per_acre_max=14.0,
+            total_cost_min=35000.0,
+            total_cost_max=48000.0,
+            msp_price=None,
+            mandi_price_avg=8000.0,
+        )
+        res_cap = score_market(capsicum, "Solapur", [])
+        self.assertEqual(res_cap["market_status"], "state_benchmark_reference")
+        self.assertEqual(res_cap["market_info"]["activePriceSource"], "state_benchmark")
+        self.assertEqual(res_cap["market_info"]["provenanceType"], "state_benchmark_reference")
+        self.assertIsNotNone(res_cap["factor_score"])
+
+        # 3. Direct vs Division APMC Hub vs Non-MSP Benchmark keep agronomic suitability invariant
+        with tempfile.TemporaryDirectory() as tmp:
+            db_no_apmc = os.path.join(tmp, "no_apmc.db")
+            seed_database(db_no_apmc)
+            conn = get_connection(db_no_apmc)
+            conn.execute("DELETE FROM price_data WHERE district = 'Latur'")
+            conn.execute("DELETE FROM mandi_price_history WHERE district = 'Latur'")
+            conn.commit()
+            conn.close()
+
+            eng_ref = HybridRecommendationEngine(db_path=self.db_path)
+            eng_no_apmc = HybridRecommendationEngine(db_path=db_no_apmc)
+            rec_ref = eng_ref.recommend(district="Latur", tehsil="Ausa", water_source="canal")
+            rec_fb = eng_no_apmc.recommend(district="Latur", tehsil="Ausa", water_source="canal")
+
+            for crop_id in ("soybean", "sugarcane", "onion"):
+                c_ref = next(c for c in rec_ref["recommendations"] if c["crop_id"] == crop_id)
+                c_fb = next(c for c in rec_fb["recommendations"] if c["crop_id"] == crop_id)
+                self.assertEqual(c_ref["agronomic_score"], c_fb["agronomic_score"])
+                self.assertIsNotNone(c_fb["factors"]["market"])
+                self.assertNotEqual(c_fb["marketInfo"]["status"], "unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()

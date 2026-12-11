@@ -26,7 +26,9 @@ export default function Profile() {
     landUnit,
     soilType,
     setLocationModalOpen,
-    soilLabData
+    soilLabData,
+    farmerUser,
+    logoutFarmer
   } = useFarm();
 
   const [activeModal, setActiveModal] = useState(null);
@@ -66,8 +68,14 @@ export default function Profile() {
             </span>
           </div>
           <div className="farmer-greeting-text">
-            <h3 className="farmer-greeting-title">{t('greetingFarmer')}</h3>
-            <p className="farmer-greeting-tagline">{t('farmerReadyTagline')}</p>
+            <h3 className="farmer-greeting-title">
+              {farmerUser?.fullName ? `${lang === 'mr' ? 'नमस्कार' : 'Hello'}, ${farmerUser.fullName}!` : t('greetingFarmer')}
+            </h3>
+            <p className="farmer-greeting-tagline">
+              {farmerUser?.phoneMasked
+                ? `${t('signedInAccountLabel')} · ${farmerUser.phoneMasked}`
+                : t('farmerReadyTagline')}
+            </p>
           </div>
         </div>
 
@@ -176,14 +184,25 @@ export default function Profile() {
           <span className="helpline-text">{t('kisanCallCenter')}</span>
         </div>
 
-        {/* Log out / Reset button */}
+        {/* Sign Out & Reset buttons */}
         <div className="logout-btn-container">
+          <button
+            type="button"
+            className="btn-outline-signout"
+            onClick={() => {
+              logoutFarmer();
+              navigate('/login');
+            }}
+          >
+            <LogOut size={18} />
+            <span>{t('signOut')}</span>
+          </button>
+
           <button
             type="button"
             className="btn-outline-danger"
             onClick={handleReset}
           >
-            <LogOut size={18} />
             <span>{confirmReset ? (lang === 'mr' ? 'पुन्हा क्लिक करून पुष्टी करा' : 'Click again to confirm reset') : t('logOut')}</span>
           </button>
         </div>

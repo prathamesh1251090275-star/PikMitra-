@@ -5,7 +5,11 @@ import os
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..config import COVERAGE_RELIABILITY_FACTORS, MANDI_API_CONFIG
+from ..config import (
+    COVERAGE_RELIABILITY_FACTORS,
+    MANDI_API_CONFIG,
+    NON_MSP_REFERENCE_PRICES,
+)
 from .mandi_api import (
     canonicalize_market_name,
     classify_record_origin,
@@ -307,11 +311,22 @@ def _build_profitability_scenarios(
             "roiPercent": roi,
         }
 
+    if "division_apmc" in price_basis:
+        price_measure = "division_apmc_hub"
+    elif "apmc" in price_basis or "historical" in price_basis:
+        price_measure = "measured_apmc"
+    elif "frp" in price_basis:
+        price_measure = "govt_frp"
+    elif "state_benchmark" in price_basis:
+        price_measure = "state_apmc_benchmark"
+    else:
+        price_measure = "govt_msp"
+
     return {
         "available": True,
         "priceBasis": price_basis,
         "measuredVsEstimated": {
-            "price": "measured_apmc" if "apmc" in price_basis or "historical" in price_basis else "govt_msp",
+            "price": price_measure,
             "yield": "estimated_crop_baseline",
             "cost": "estimated_crop_baseline",
         },
@@ -328,6 +343,8 @@ def score_market(
     normalized_acres: float = 1.0,
     historical_rows: Optional[List[Dict[str, Any]]] = None,
     reference_date: Optional[date] = None,
+    regional_fallback_meta: Optional[Dict[str, Any]] = None,
+    allow_non_msp_reference: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate economic potential, market price quality, historical trend & scaled profitability."""
     yield_min = float(crop["yield_per_acre_min"])
@@ -446,14 +463,37 @@ def score_market(
     trend_info = compute_historical_price_trend(deduped_all, anchor_date=max_obs_date)
     price_trend_pct = trend_info["priceTrendPct"]
 
-    # Determine authoritative price source strictly separating APMC vs MSP
+    # Determine authoritative price source:
+    # 1. Direct district APMC modal price
+    # 2. Same-division APMC hub fallback (explicitly labeled as regional hub, never local yard)
+    # 3. Government CACP MSP floor price (16 statutory MSP crops)
+    # 4. Statutory Sugarcane FRP / MSAMB-NHB State Horticulture & Commodity Benchmark (39 non-MSP crops)
+    is_regional_fallback = bool(regional_fallback_meta and avg_modal is not None)
     active_price: Optional[float] = None
     market_status = "unavailable"
     active_price_source = "unavailable"
     price_source_label_mr = "बाजारभाव माहिती उपलब्ध नाही"
     price_source_label_en = "Market price data unavailable"
+    ref_price_type: Optional[str] = None
+    ref_price_val: Optional[float] = None
+    ref_data_source: Optional[str] = None
 
-    if avg_modal is not None:
+    if avg_modal is not None and is_regional_fallback:
+        src_dist = str(regional_fallback_meta.get("source_district") or "").strip() or district
+        src_div = str(regional_fallback_meta.get("division") or "").strip() or "Regional"
+        active_price = avg_modal
+        market_status = "division_apmc_fallback"
+        active_price_source = "division_apmc"
+        age_txt_mr = f"{age_days} दिवस जुना, " if age_days is not None else ""
+        age_txt_en = f"{age_days}d old, " if age_days is not None else ""
+        obs_disp = latest_obs_iso or latest_date_display or ""
+        price_source_label_mr = (
+            f"{src_dist} APMC ({src_div} विभाग केंद्र • {age_txt_mr}{obs_disp} • {district} थेट यार्ड नाही)"
+        )
+        price_source_label_en = (
+            f"{src_dist} APMC ({src_div} Division Hub • {age_txt_en}{obs_disp} • not {district} direct yard)"
+        )
+    elif avg_modal is not None:
         active_price = avg_modal
         market_status = "live_apmc"
         active_price_source = "apmc"
@@ -480,6 +520,35 @@ def score_market(
         freshness_status = "reference"
         price_source_label_mr = f"शासकीय हमीभाव MSP (₹{int(round(msp_price))}/क्विं.)"
         price_source_label_en = f"Government MSP floor price (₹{int(round(msp_price))}/qtl)"
+    else:
+        non_msp_ref = (
+            NON_MSP_REFERENCE_PRICES.get(str(crop.get("crop_id") or ""))
+            if allow_non_msp_reference
+            else None
+        )
+        if non_msp_ref is not None and float(non_msp_ref.get("price") or 0) > 0:
+            active_price = float(non_msp_ref["price"])
+            ref_price_val = active_price
+            ref_price_type = str(non_msp_ref["type"])
+            ref_data_source = str(non_msp_ref.get("source_en") or "MSAMB State Reference Benchmark")
+            if ref_price_type == "frp_reference":
+                market_status = "frp_reference"
+                active_price_source = "frp"
+                provenance_type = "frp_reference"
+                origin_type = "frp_reference"
+                freshness_status = "reference"
+                price_source_label_mr = f"शासकीय रास्त व किफायतशीर दर FRP (₹{int(round(active_price)):,})"
+                price_source_label_en = f"Statutory Govt FRP floor price (₹{int(round(active_price)):,})"
+            else:
+                market_status = "state_benchmark_reference"
+                active_price_source = "state_benchmark"
+                provenance_type = "state_benchmark_reference"
+                origin_type = "state_benchmark_reference"
+                freshness_status = "reference"
+                src_mr = str(non_msp_ref.get("source_mr") or "MSAMB महाराष्ट्र राज्य संदर्भ दर")
+                src_en = str(non_msp_ref.get("source_en") or "MSAMB State Reference Benchmark")
+                price_source_label_mr = f"{src_mr} (₹{int(round(active_price)):,}/क्विं.)"
+                price_source_label_en = f"{src_en} (₹{int(round(active_price)):,}/qtl)"
 
     # Economics calculation (scaled by normalized_acres)
     econ_price = active_price if active_price is not None else (fallback_est_price or 0.0)
@@ -511,7 +580,9 @@ def score_market(
     if avg_modal is not None:
         low_scen_price = min(hist_mins) if hist_mins else (min_modal or avg_modal)
         high_scen_price = max(hist_maxs) if hist_maxs else (max_modal or avg_modal)
-        if len({r.get("_obs_iso") for r in dated_rows}) > 1:
+        if is_regional_fallback:
+            price_basis = "division_apmc_hub_range"
+        elif len({r.get("_obs_iso") for r in dated_rows}) > 1:
             price_basis = "measured_historical_min_avg_max"
         else:
             price_basis = "apmc_current_range"
@@ -519,6 +590,10 @@ def score_market(
         low_scen_price = msp_price
         high_scen_price = msp_price
         price_basis = "govt_msp_reference"
+    elif ref_price_val is not None:
+        low_scen_price = ref_price_val
+        high_scen_price = ref_price_val
+        price_basis = "govt_frp_reference" if ref_price_type == "frp_reference" else "state_benchmark_reference"
     else:
         low_scen_price = None
         high_scen_price = None
@@ -722,6 +797,14 @@ def score_market(
                 msp_bonus = min(6.0, ((active_price - msp_price) / msp_price) * 35.0)
             else:
                 msp_bonus = -min(10.0, ((msp_price - active_price) / msp_price) * 28.0)
+    elif market_status == "division_apmc_fallback":
+        roi_score += 2.0 if not is_stale else 0.0
+        if msp_price and msp_price > 0:
+            price_vs_msp_pct = round(((active_price - msp_price) / msp_price) * 100.0, 1)
+            if active_price >= msp_price:
+                msp_bonus = min(5.0, ((active_price - msp_price) / msp_price) * 30.0)
+            else:
+                msp_bonus = -min(9.0, ((msp_price - active_price) / msp_price) * 25.0)
     else:
         roi_score -= 4.0
 
@@ -754,6 +837,19 @@ def score_market(
         else:
             cov_fraction = mkt_cov_table["live_apmc_aging"]
             econ_reliability = "medium"
+    elif market_status == "division_apmc_fallback":
+        if is_stale:
+            cov_fraction = min(mkt_cov_table["division_apmc_fallback"], mkt_cov_table["live_apmc_stale"])
+            econ_reliability = "low"
+        else:
+            cov_fraction = mkt_cov_table["division_apmc_fallback"]
+            econ_reliability = "medium"
+    elif market_status == "frp_reference":
+        econ_reliability = "medium"
+        cov_fraction = mkt_cov_table["frp_reference"]
+    elif market_status == "state_benchmark_reference":
+        econ_reliability = "medium"
+        cov_fraction = mkt_cov_table["state_benchmark_reference"]
     else:
         econ_reliability = "medium"
         cov_fraction = mkt_cov_table["msp_reference"]
@@ -785,7 +881,12 @@ def score_market(
         "provenanceType": provenance_type,
         "originType": origin_type,
         "isSeeded": is_seeded,
-        "dataSource": ", ".join(data_sources_used) if data_sources_used else ("Government MSP Schedule" if msp_price else None),
+        "isRegionalFallback": is_regional_fallback,
+        "fallbackSourceDistrict": regional_fallback_meta.get("source_district") if is_regional_fallback else None,
+        "fallbackDivision": regional_fallback_meta.get("division") if is_regional_fallback else None,
+        "referencePriceType": ref_price_type,
+        "referencePrice": round(ref_price_val, 2) if ref_price_val is not None else None,
+        "dataSource": ", ".join(data_sources_used) if data_sources_used else ("Government MSP Schedule" if active_price_source == "msp" else ref_data_source),
         "priceUnit": "INR/Quintal",
         "aggregationMethod": aggregation_method,
         "arrivalQuantityTotal": arrival_qty_total,

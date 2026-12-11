@@ -71,8 +71,12 @@ export default function CropDetails() {
   };
 
   const getPriceBasisLabel = () => {
-    if (econ.priceSourceKind === 'apmc') return crop.marketInfo?.sourceLabel_mr && lang === 'mr' ? crop.marketInfo.sourceLabel_mr : (crop.marketInfo?.sourceLabel_en || t('provenanceCachedDb'));
-    if (econ.priceSourceKind === 'msp') return t('provenanceMsp');
+    const srcLabel = lang === 'mr' ? crop.marketInfo?.sourceLabel_mr : crop.marketInfo?.sourceLabel_en;
+    if (econ.priceSourceKind === 'apmc') return srcLabel || t('provenanceCachedDb');
+    if (econ.priceSourceKind === 'division_apmc') return srcLabel || t('provenanceDivisionApmc');
+    if (econ.priceSourceKind === 'msp') return srcLabel || t('provenanceMsp');
+    if (econ.priceSourceKind === 'frp') return srcLabel || t('provenanceFrp');
+    if (econ.priceSourceKind === 'state_benchmark') return srcLabel || t('provenanceStateBenchmark');
     if (econ.priceSourceKind === 'baseline') return t('indicativeBaselineLabel');
     return t('unavailableLabel');
   };
@@ -386,14 +390,21 @@ export default function CropDetails() {
                   </span>
                 </div>
 
-                {crop.mspPrice !== null && crop.mspPrice !== undefined && (
+                {crop.mspPrice !== null && crop.mspPrice !== undefined ? (
                   <div className="kv-row">
                     <span>{t('mspGovt')} ({t('provenanceMsp')})</span>
                     <strong>
                       ₹ {crop.mspPrice.toLocaleString()} / {t('quintals')}
                     </strong>
                   </div>
-                )}
+                ) : econ.referencePrice !== null ? (
+                  <div className="kv-row">
+                    <span>{t('priceUsedLabel')}</span>
+                    <strong style={{ textAlign: 'right', maxWidth: '60%' }}>
+                      ₹ {Math.round(econ.referencePrice).toLocaleString()} • {getPriceBasisLabel()}
+                    </strong>
+                  </div>
+                ) : null}
 
                 <div className="kv-row">
                   <span>{t('peakArrivals')}</span>
@@ -750,7 +761,9 @@ export default function CropDetails() {
             {/* 5. Stored APMC Markets (if already returned by recommendation engine) */}
             {Array.isArray(crop.marketInfo?.markets) && crop.marketInfo.markets.length > 0 && (
               <div className="info-box-card" style={{ marginTop: '1rem' }}>
-                <h4 className="info-box-title">{t('topMandis')} ({districtName})</h4>
+                <h4 className="info-box-title">
+                  {t('topMandis')} ({crop.marketInfo?.isRegionalFallback && crop.marketInfo?.fallbackSourceDistrict ? crop.marketInfo.fallbackSourceDistrict : districtName})
+                </h4>
                 <div className="mandi-market-list">
                   {crop.marketInfo.markets.map((m, idx) => (
                     <div key={idx} className="mandi-market-row">

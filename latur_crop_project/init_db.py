@@ -391,8 +391,9 @@ def ensure_database_initialized(db_path: str = DB_PATH) -> Dict[str, Any]:
         applied_migrations = migrate_database(conn)
         regions_cnt = conn.execute("SELECT COUNT(*) FROM regions").fetchone()[0]
         crops_cnt = conn.execute("SELECT COUNT(*) FROM crops").fetchone()[0]
+        price_dist_cnt = conn.execute("SELECT COUNT(DISTINCT district) FROM price_data").fetchone()[0]
         seeded = False
-        if not existed or regions_cnt == 0 or crops_cnt == 0:
+        if not existed or regions_cnt == 0 or crops_cnt == 0 or price_dist_cnt < 36:
             seed_reference_data(conn)
             seeded = True
         return {

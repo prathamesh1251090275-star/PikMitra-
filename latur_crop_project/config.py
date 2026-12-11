@@ -97,7 +97,10 @@ COVERAGE_RELIABILITY_FACTORS = {
         "live_apmc_fresh": 1.0,
         "live_apmc_aging": 0.80,
         "live_apmc_stale": 0.50,
+        "division_apmc_fallback": 0.65,
         "msp_reference": 0.60,
+        "frp_reference": 0.60,
+        "state_benchmark_reference": 0.50,
         "unavailable": 0.0,
     },
 }
@@ -1031,4 +1034,252 @@ CROP_COMMODITY_ALIASES = {
     "fig": ["Fig(Anjura/Anjeer)", "Fig"],
     "jackfruit": ["Jack Fruit", "Jackfruit"],
 }
+
+# Statutory FRP (Sugarcane) & MSAMB/NHB State Benchmark Reference Prices for the
+# 39 crops NOT covered by CACP Government MSP (fruits, vegetables, spices, sugarcane, linseed).
+# Prices align strictly with yield/revenue modeling in cropsData.js (per modeled yield unit).
+# Note: CACP MSP crops (soybean, gram, cotton, tur, jowar, wheat, etc.) are intentionally omitted
+# so missing MSP/APMC on an MSP crop still behaves strictly per statutory MSP availability.
+NON_MSP_REFERENCE_PRICES = {
+    # Statutory Sugarcane Fair & Remunerative Price (FRP) Reference
+    "sugarcane": {
+        "price": 3000.0,
+        "type": "frp_reference",
+        "source_en": "Statutory Govt FRP / Maharashtra Sugar Mill Reference",
+        "source_mr": "शासकीय रास्त व किफायतशीर दर (FRP / साखर कारखाना संदर्भ)",
+    },
+    # Non-MSP Oilseed
+    "linseed": {
+        "price": 6500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra State APMC Benchmark (Non-MSP Oilseed)",
+        "source_mr": "महाराष्ट्र राज्य कृषी पणन मंडळ (MSAMB) संदर्भ दर",
+    },
+    # Non-MSP Spices / Cashcrops
+    "ginger": {
+        "price": 15000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra State APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य कृषी पणन मंडळ (MSAMB) संदर्भ दर",
+    },
+    "turmeric": {
+        "price": 14000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra State APMC Benchmark (Sangli/Hingoli Reference)",
+        "source_mr": "महाराष्ट्र राज्य कृषी पणन मंडळ (MSAMB) हळद संदर्भ दर",
+    },
+    # Non-MSP Fruits (NHB / MSAMB Horticulture State Benchmarks)
+    "amla": {
+        "price": 9000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "banana": {
+        "price": 3000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "ber": {
+        "price": 4000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "cashew": {
+        "price": 18000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "custard_apple": {
+        "price": 6000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "fig": {
+        "price": 12000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "grapes": {
+        "price": 8000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "guava": {
+        "price": 4500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "jackfruit": {
+        "price": 5000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "lemon": {
+        "price": 5500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "mango": {
+        "price": 9000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "mosambi": {
+        "price": 4500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "muskmelon": {
+        "price": 2000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "orange": {
+        "price": 5500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "papaya": {
+        "price": 2500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "pomegranate": {
+        "price": 15000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "sapota": {
+        "price": 5000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "strawberry": {
+        "price": 15000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "tamarind": {
+        "price": 7000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    "watermelon": {
+        "price": 1800.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB / NHB Maharashtra Horticulture Benchmark",
+        "source_mr": "महाराष्ट्र राज्य फलोत्पादन / MSAMB संदर्भ दर",
+    },
+    # Non-MSP Vegetables (MSAMB / Agmarknet Maharashtra Benchmarks)
+    "bhendi": {
+        "price": 1800.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "brinjal": {
+        "price": 2500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "cabbage": {
+        "price": 1800.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "capsicum": {
+        "price": 8000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "carrot": {
+        "price": 3000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "cauliflower": {
+        "price": 2200.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "chilli": {
+        "price": 8000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "coriander": {
+        "price": 9000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "cucumber": {
+        "price": 2000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "french_beans": {
+        "price": 3500.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "garlic": {
+        "price": 25000.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "onion": {
+        "price": 1600.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "peas": {
+        "price": 2800.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "potato": {
+        "price": 1300.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+    "tomato": {
+        "price": 1100.0,
+        "type": "state_benchmark_reference",
+        "source_en": "MSAMB Maharashtra Vegetable APMC Benchmark",
+        "source_mr": "महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर",
+    },
+}
+
 

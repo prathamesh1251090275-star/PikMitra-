@@ -220,7 +220,7 @@ class HybridEngineTestCase(unittest.TestCase):
         self.assertGreater(mango_konkan["suitability_score"], cotton_konkan["suitability_score"])
 
     def test_7_unavailable_market_sets_market_null_and_missing_data(self):
-        # Solapur has no APMC price rows in price_data, and pomegranate has msp_price=NULL
+        # Solapur now has district APMC market coverage for pomegranate while still lacking regional soil chemistry
         res = self.engine.recommend(
             district="Solapur",
             tehsil="Sangola",
@@ -230,13 +230,41 @@ class HybridEngineTestCase(unittest.TestCase):
         )
         self.assertFalse(res["regional_soil_available"])
         pom = self._by_id(res, "pomegranate")
-        self.assertIsNone(pom["factors"]["market"])
-        self.assertIn("market", pom["missing_data"])
+        self.assertIsNotNone(pom["factors"]["market"])
+        self.assertNotIn("market", pom["missing_data"])
         self.assertIn("regional_soil_chemistry", pom["missing_data"])
-        self.assertEqual(pom["marketInfo"]["status"], "unavailable")
-        # Missing market + missing regional chemistry must lower data coverage
-        self.assertLess(pom["data_coverage_percent"], 80.0)
+        self.assertNotEqual(pom["marketInfo"]["status"], "unavailable")
         self.assertEqual(pom["confidence"], "medium")
+
+        # When APMC, MSP, and non-MSP benchmarks are absent in an isolated DB, factors.market is None & missing_data includes 'market'
+        with tempfile.TemporaryDirectory() as tmp:
+            db_unavail = os.path.join(tmp, "unavail_mkt.db")
+            seed_database(db_unavail)
+            conn = get_connection(db_unavail)
+            conn.execute("DELETE FROM price_data")
+            conn.execute("DELETE FROM mandi_price_history")
+            conn.execute("UPDATE crops SET msp_price = NULL")
+            conn.commit()
+            conn.close()
+            with patch.dict(
+                "latur_crop_project.recommendation_engine.market_scoring.NON_MSP_REFERENCE_PRICES",
+                {},
+                clear=True,
+            ):
+                eng_u = HybridRecommendationEngine(db_path=db_unavail)
+                res_u = eng_u.recommend(
+                    district="Solapur",
+                    tehsil="Sangola",
+                    soil_type="mixed",
+                    water_source="drip",
+                    mode="standard",
+                )
+            pom_u = self._by_id(res_u, "pomegranate")
+            self.assertIsNone(pom_u["factors"]["market"])
+            self.assertIn("market", pom_u["missing_data"])
+            self.assertEqual(pom_u["marketInfo"]["status"], "unavailable")
+            self.assertLess(pom_u["data_coverage_percent"], 80.0)
+            self.assertEqual(pom_u["confidence"], "medium")
 
     def test_8_regional_specialty_never_overrides_severe_water_or_soil_constraint(self):
         # Kolhapur has sugarcane specialty, but rainfed MUST still reject sugarcane
@@ -965,6 +993,39 @@ class HybridEngineTestCase(unittest.TestCase):
         self.assertTrue(res_obs["climate_metadata"]["is_observed_weather"])
         soy_obs = self._by_id(res_obs, "soybean")
         self.assertEqual(soy_obs["confidence"], "high")
+
+    def test_31_all_36_districts_and_55_crops_market_resolution(self):
+        from latur_crop_project.recommendation_engine.mandi_api import MandiPriceService
+
+        overview = MandiPriceService(db_path=self.db_path).get_maharashtra_market_overview()
+        self.assertEqual(overview["totalDistricts"], 36)
+        self.assertEqual(overview["districtsWithData"], 36)
+
+        # Across major districts spanning all divisions, zero crops should report unavailable market or missing 'market'
+        sample_regions = [
+            ("Solapur", "Sangola"),
+            ("Ratnagiri", "Ratnagiri"),
+            ("Pune", "Haveli"),
+            ("Nashik", "Niphad"),
+            ("Latur", "Ausa"),
+            ("Nagpur", "Kamptee"),
+        ]
+        for dist, teh in sample_regions:
+            res = self.engine.recommend(district=dist, tehsil=teh, water_source="drip", mode="standard")
+            self.assertEqual(res["count"], 55)
+            for item in res["recommendations"]:
+                self.assertIsNotNone(item["factors"]["market"], f"{dist}/{item['crop_id']} missing market factor")
+                self.assertNotIn("market", item["missing_data"], f"{dist}/{item['crop_id']} flagged missing market")
+                self.assertNotEqual(item["marketInfo"]["status"], "unavailable", f"{dist}/{item['crop_id']} market unavailable")
+
+        # Pune has no direct onion APMC row in seeded price_data, so it resolves from Pune-division APMC hub cleanly
+        res_pune = self.engine.recommend(district="Pune", tehsil="Haveli", water_source="drip", mode="standard")
+        onion_pune = self._by_id(res_pune, "onion")
+        self.assertEqual(onion_pune["marketInfo"]["status"], "division_apmc_fallback")
+        self.assertEqual(onion_pune["marketInfo"]["activePriceSource"], "division_apmc")
+        self.assertTrue(onion_pune["marketInfo"]["isRegionalFallback"])
+        self.assertIn(onion_pune["marketInfo"]["fallbackSourceDistrict"], ("Satara", "Solapur"))
+        self.assertNotEqual(onion_pune["marketInfo"]["provenanceType"], "live_api")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Stdlib ThreadingHTTPServer exposing the Hybrid Crop Recommendation Engine API."""
 
 import argparse
+import base64
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import hashlib
@@ -9,6 +10,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -17,7 +19,7 @@ from typing import Any, Deque, Dict, Optional, Set
 from urllib.parse import parse_qs, unquote, urlparse
 
 from ..config import DB_PATH
-from ..db import check_db_health, get_connection
+from ..db import check_db_health, ensure_farmer_accounts_table, get_connection
 from ..init_db import ensure_database_initialized
 from ..recommendation_engine.agri_api import (
     AgriDataSyncService,
@@ -147,8 +149,101 @@ class RecommendationHTTPServer(ThreadingHTTPServer):
         )
         super().__init__(server_address, RequestHandlerClass)
 
+    def issue_farmer_account_token(self, farmer_id: int, ttl_seconds: int = 86400 * 7) -> str:
+        payload = json.dumps(
+            {"v": 1, "uid": int(farmer_id), "exp": int(time.time()) + int(ttl_seconds)},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        payload_b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+        sig = hmac.new(self.token_secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        return f"pm1.{payload_b64}.{sig_b64}"
+
+    def verify_farmer_account_token(self, raw_token: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not raw_token or not isinstance(raw_token, str) or not raw_token.startswith("pm1."):
+            return None
+        parts = raw_token.split(".")
+        if len(parts) != 3:
+            return None
+        _, payload_b64, sig_b64 = parts
+        expected_sig = hmac.new(self.token_secret, payload_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).rstrip(b"=").decode("ascii")
+        if not hmac.compare_digest(sig_b64, expected_b64):
+            return None
+        try:
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(claims, dict) or claims.get("v") != 1:
+            return None
+        uid = claims.get("uid")
+        exp = claims.get("exp")
+        if not isinstance(uid, int) or uid <= 0 or not isinstance(exp, int) or exp < int(time.time()):
+            return None
+        return claims
+
     def hash_farmer_token(self, raw_token: str) -> str:
+        if raw_token.startswith("pm1."):
+            claims = self.verify_farmer_account_token(raw_token)
+            if claims:
+                subject = f"farmer:{claims['uid']}".encode("utf-8")
+                return hmac.new(self.token_secret, subject, hashlib.sha256).hexdigest()
         return hmac.new(self.token_secret, raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_DUMMY_SCRYPT_SALT = b"peekmitra_timing"
+
+
+def _normalize_phone(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    digits = re.sub(r"\D+", "", raw.strip())
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    if len(digits) != 10 or digits[0] not in "6789":
+        return None
+    return digits
+
+
+def _mask_phone(phone: str) -> str:
+    if len(phone) >= 4:
+        return f"******{phone[-4:]}"
+    return "****"
+
+
+def _validate_pin(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    pin = raw.strip()
+    if len(pin) < 4 or len(pin) > 20 or any(ch.isspace() for ch in pin):
+        return None
+    return pin
+
+
+def _hash_pin(pin: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(pin.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def _verify_pin(pin: str, stored_hash: Optional[str]) -> bool:
+    if not stored_hash or not isinstance(stored_hash, str):
+        hashlib.scrypt(pin.encode("utf-8"), salt=_DUMMY_SCRYPT_SALT, n=16384, r=8, p=1, dklen=32)
+        return False
+    parts = stored_hash.split("$")
+    if len(parts) != 3 or parts[0] != "scrypt":
+        hashlib.scrypt(pin.encode("utf-8"), salt=_DUMMY_SCRYPT_SALT, n=16384, r=8, p=1, dklen=32)
+        return False
+    try:
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+    except ValueError:
+        return False
+    derived = hashlib.scrypt(pin.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return hmac.compare_digest(derived, expected)
 
 
 class RecommendationHandler(BaseHTTPRequestHandler):
@@ -205,15 +300,19 @@ class RecommendationHandler(BaseHTTPRequestHandler):
         return True
 
     def _extract_auth_token(self) -> Optional[str]:
+        tok: Optional[str] = None
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if auth_hdr.lower().startswith("bearer "):
-            tok = auth_hdr[7:].strip()
-            if 16 <= len(tok) <= 256:
-                return tok
-        x_tok = (self.headers.get("X-Farmer-Token") or "").strip()
-        if 16 <= len(x_tok) <= 256:
-            return x_tok
-        return None
+            cand = auth_hdr[7:].strip()
+            if 16 <= len(cand) <= 256:
+                tok = cand
+        if tok is None:
+            x_tok = (self.headers.get("X-Farmer-Token") or "").strip()
+            if 16 <= len(x_tok) <= 256:
+                tok = x_tok
+        if tok and tok.startswith("pm1.") and not self.server.verify_farmer_account_token(tok):
+            return None
+        return tok
 
     def _is_admin_token(self, token: Optional[str]) -> bool:
         configured = _env_str("ADMIN_API_TOKEN")
@@ -362,6 +461,52 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     "engine": "hybrid_python_v1",
                     "schema_version": health.get("schema_version"),
                     "counts": health.get("counts"),
+                },
+            )
+            return
+
+        if path == "/api/auth/me":
+            token = self._extract_auth_token()
+            if not token:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Authentication required", "code": "UNAUTHORIZED"})
+                return
+            if self._is_admin_token(token):
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "authenticated": True,
+                        "role": "admin",
+                        "farmer": {"id": 0, "fullName": "Administrator", "phoneMasked": "Admin", "district": "Latur"},
+                    },
+                )
+                return
+            claims = self.server.verify_farmer_account_token(token)
+            if not claims:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or expired session", "code": "UNAUTHORIZED"})
+                return
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                ensure_farmer_accounts_table(conn)
+                row = conn.execute(
+                    "SELECT id, phone, full_name, district FROM farmer_accounts WHERE id = ?",
+                    (claims["uid"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            if not row:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Account not found", "code": "UNAUTHORIZED"})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "authenticated": True,
+                    "role": "farmer",
+                    "farmer": {
+                        "id": row["id"],
+                        "fullName": row["full_name"],
+                        "phoneMasked": _mask_phone(row["phone"]),
+                        "district": row["district"] or "Latur",
+                    },
                 },
             )
             return
@@ -924,6 +1069,133 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {"token": token, "token_type": "Bearer"},
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if path == "/api/auth/register":
+            raw_name = str(body.get("fullName") or body.get("full_name") or "").strip()
+            full_name = " ".join(raw_name.split())
+            if len(full_name) < 2 or len(full_name) > 80:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Enter farmer name (2 to 80 characters)", "code": "VALIDATION_ERROR"},
+                )
+                return
+            phone = _normalize_phone(body.get("phone"))
+            if not phone:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Enter a valid 10-digit mobile number", "code": "VALIDATION_ERROR"},
+                )
+                return
+            pin = _validate_pin(body.get("pin"))
+            if not pin:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Security PIN must be 4 to 20 characters without spaces", "code": "VALIDATION_ERROR"},
+                )
+                return
+            confirm_pin = body.get("confirmPin") if "confirmPin" in body else body.get("confirm_pin")
+            if confirm_pin is not None and not hmac.compare_digest(pin, str(confirm_pin).strip()):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Security PIN and confirmation do not match", "code": "VALIDATION_ERROR"},
+                )
+                return
+
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                ensure_farmer_accounts_table(conn)
+                raw_district = body.get("district")
+                resolved_district = "Latur"
+                if raw_district and str(raw_district).strip():
+                    matched = self._resolve_valid_district(conn, raw_district)
+                    if matched:
+                        resolved_district = matched
+                pin_hash = _hash_pin(pin)
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO farmer_accounts (phone, full_name, district, pin_hash, last_login_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        """,
+                        (phone, full_name, resolved_district, pin_hash),
+                    )
+                    conn.commit()
+                    farmer_id = int(cur.lastrowid)
+                except sqlite3.IntegrityError:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "An account with this mobile number already exists. Please sign in.", "code": "ACCOUNT_EXISTS"},
+                    )
+                    return
+            finally:
+                conn.close()
+
+            token = self.server.issue_farmer_account_token(farmer_id)
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "token": token,
+                    "token_type": "Bearer",
+                    "farmer": {
+                        "id": farmer_id,
+                        "fullName": full_name,
+                        "phoneMasked": _mask_phone(phone),
+                        "district": resolved_district,
+                    },
+                },
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+
+        if path == "/api/auth/login":
+            phone = _normalize_phone(body.get("phone"))
+            pin = _validate_pin(body.get("pin"))
+            if not phone or not pin:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Enter a valid 10-digit mobile number and security PIN", "code": "VALIDATION_ERROR"},
+                )
+                return
+
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                ensure_farmer_accounts_table(conn)
+                row = conn.execute(
+                    "SELECT id, phone, full_name, district, pin_hash FROM farmer_accounts WHERE phone = ?",
+                    (phone,),
+                ).fetchone()
+                pin_ok = _verify_pin(pin, row["pin_hash"] if row else None)
+                if not row or not pin_ok:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "Invalid mobile number or security PIN", "code": "INVALID_CREDENTIALS"},
+                    )
+                    return
+                conn.execute(
+                    "UPDATE farmer_accounts SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (row["id"],),
+                )
+                conn.commit()
+                farmer_payload = {
+                    "id": row["id"],
+                    "fullName": row["full_name"],
+                    "phoneMasked": _mask_phone(row["phone"]),
+                    "district": row["district"] or "Latur",
+                }
+            finally:
+                conn.close()
+
+            token = self.server.issue_farmer_account_token(farmer_payload["id"])
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "token": token,
+                    "token_type": "Bearer",
+                    "farmer": farmer_payload,
+                },
                 extra_headers={"Cache-Control": "no-store"},
             )
             return

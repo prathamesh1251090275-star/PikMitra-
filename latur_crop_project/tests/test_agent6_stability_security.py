@@ -447,6 +447,126 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
             if fail_proc.stderr:
                 fail_proc.stderr.close()
 
+    def test_6_farmer_account_register_login_and_session_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "auth_test.db")
+            seed_database(db_path)
+
+            server = RecommendationHTTPServer(
+                ("127.0.0.1", 0),
+                RecommendationHandler,
+                db_path=db_path,
+                rate_limit_max=50,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn_http = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+
+                # 1. Register new farmer
+                conn_http.request(
+                    "POST",
+                    "/api/auth/register",
+                    body=json.dumps({
+                        "fullName": "Ramesh Deshmukh",
+                        "phone": "9876543210",
+                        "pin": "4321",
+                        "confirmPin": "4321",
+                        "district": "Latur",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                reg_resp = conn_http.getresponse()
+                reg_data = json.loads(reg_resp.read().decode("utf-8"))
+                self.assertEqual(reg_resp.status, 201)
+                self.assertTrue(reg_data["token"].startswith("pm1."))
+                self.assertEqual(reg_data["farmer"]["fullName"], "Ramesh Deshmukh")
+                self.assertEqual(reg_data["farmer"]["phoneMasked"], "******3210")
+
+                # Duplicate phone returns 409
+                conn_http.request(
+                    "POST",
+                    "/api/auth/register",
+                    body=json.dumps({
+                        "fullName": "Other Farmer",
+                        "phone": "9876543210",
+                        "pin": "9999",
+                        "confirmPin": "9999",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                dup_resp = conn_http.getresponse()
+                dup_resp.read()
+                self.assertEqual(dup_resp.status, 409)
+
+                # 2. Save a soil report using registration token
+                token_reg = reg_data["token"]
+                conn_http.request(
+                    "POST",
+                    "/api/soil-gap",
+                    body=json.dumps({
+                        "district": "Latur",
+                        "tehsil": "Ausa",
+                        "save": True,
+                        "profile_name": "Ramesh Plot 1",
+                        "soil_lab_data": {"ph": 7.0, "ec": 0.45},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token_reg}"},
+                )
+                save_resp = conn_http.getresponse()
+                save_data = json.loads(save_resp.read().decode("utf-8"))
+                self.assertEqual(save_resp.status, 200)
+                report_id = save_data["saved_report_id"]
+
+                # 3. Wrong PIN rejected with 401
+                conn_http.request(
+                    "POST",
+                    "/api/auth/login",
+                    body=json.dumps({"phone": "9876543210", "pin": "0000"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                bad_login = conn_http.getresponse()
+                bad_login.read()
+                self.assertEqual(bad_login.status, 401)
+
+                # 4. Correct PIN returns fresh signed token and preserves soil report access
+                conn_http.request(
+                    "POST",
+                    "/api/auth/login",
+                    body=json.dumps({"phone": "9876543210", "pin": "4321"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                ok_login = conn_http.getresponse()
+                ok_login_data = json.loads(ok_login.read().decode("utf-8"))
+                self.assertEqual(ok_login.status, 200)
+                token_login = ok_login_data["token"]
+
+                # /api/auth/me works with valid token and rejects tampered token
+                conn_http.request("GET", "/api/auth/me", headers={"Authorization": f"Bearer {token_login}"})
+                me_resp = conn_http.getresponse()
+                me_data = json.loads(me_resp.read().decode("utf-8"))
+                self.assertEqual(me_resp.status, 200)
+                self.assertTrue(me_data["authenticated"])
+                self.assertEqual(me_data["farmer"]["fullName"], "Ramesh Deshmukh")
+
+                conn_http.request("GET", "/api/auth/me", headers={"Authorization": f"Bearer {token_login}tampered"})
+                bad_me = conn_http.getresponse()
+                bad_me.read()
+                self.assertEqual(bad_me.status, 401)
+
+                # Saved report from previous session is still accessible after fresh login
+                conn_http.request("GET", "/api/soil-reports", headers={"Authorization": f"Bearer {token_login}"})
+                rep_resp = conn_http.getresponse()
+                rep_data = json.loads(rep_resp.read().decode("utf-8"))
+                self.assertEqual(rep_resp.status, 200)
+                self.assertEqual(len(rep_data["reports"]), 1)
+                self.assertEqual(rep_data["reports"][0]["id"], report_id)
+                conn_http.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

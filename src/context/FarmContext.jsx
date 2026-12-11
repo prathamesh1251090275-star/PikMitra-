@@ -70,6 +70,7 @@ export function FarmProvider({ children }) {
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [isLocationModalOpen, setLocationModalOpen] = useState(false);
   const [farmerToken, setFarmerToken] = useState(null);
+  const [farmerUser, setFarmerUser] = useState(null);
 
   // Authoritative Python Backend State
   const [backendCrops, setBackendCrops] = useState(null);
@@ -346,6 +347,63 @@ export function FarmProvider({ children }) {
     fetchRecommendations();
   }, [fetchRecommendations]);
 
+  const loginFarmer = useCallback(async ({ phone, pin }) => {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, pin }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.token) {
+      throw new Error(data?.error || (lang === 'mr' ? 'मोबाईल नंबर किंवा पिन चुकीचा आहे' : 'Invalid mobile number or security PIN'));
+    }
+    setFarmerToken(data.token);
+    setFarmerUser(data.farmer || null);
+    if (data.farmer?.district) {
+      setDistrictState(data.farmer.district);
+      const list = TEHSILS_BY_DISTRICT[data.farmer.district] || [];
+      if (list.length > 0 && !list.some((item) => item.id === tehsil)) {
+        setTehsil(list[0].id);
+      }
+    }
+    return data.farmer;
+  }, [lang, tehsil]);
+
+  const registerFarmer = useCallback(async ({ fullName, phone, pin, confirmPin, district: selectedDistrict }) => {
+    const targetDist = selectedDistrict || district;
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName,
+        phone,
+        pin,
+        confirmPin,
+        district: targetDist,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.token) {
+      throw new Error(data?.error || (lang === 'mr' ? 'खाते तयार करता आले नाही' : 'Unable to create farmer account'));
+    }
+    setFarmerToken(data.token);
+    setFarmerUser(data.farmer || null);
+    if (data.farmer?.district) {
+      setDistrictState(data.farmer.district);
+      const list = TEHSILS_BY_DISTRICT[data.farmer.district] || [];
+      if (list.length > 0 && !list.some((item) => item.id === tehsil)) {
+        setTehsil(list[0].id);
+      }
+    }
+    return data.farmer;
+  }, [district, lang, tehsil]);
+
+  const logoutFarmer = useCallback(() => {
+    setFarmerToken(null);
+    setFarmerUser(null);
+    setLocationModalOpen(false);
+  }, []);
+
   // Audio Text-to-Speech
   const speakText = (text) => {
     if (!('speechSynthesis' in window)) return;
@@ -472,6 +530,11 @@ export function FarmProvider({ children }) {
     recommendationError,
     backendMeta,
     refreshRecommendations: fetchRecommendations,
+    isAuthenticated: Boolean(farmerToken),
+    farmerUser,
+    loginFarmer,
+    registerFarmer,
+    logoutFarmer,
   };
 
   return <FarmContext.Provider value={value}>{children}</FarmContext.Provider>;

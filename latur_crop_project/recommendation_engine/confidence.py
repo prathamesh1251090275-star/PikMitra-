@@ -94,9 +94,14 @@ def compute_confidence(
     market_provenance = (market_info or {}).get("provenanceType") or "unknown"
     is_stale_market = bool((market_info or {}).get("isStale", False))
     market_source_type = (market_info or {}).get("activePriceSource") or "unavailable"
-    market_geo = (
-        "district" if market_source_type == "apmc" else ("national_msp" if market_source_type == "msp" else "unavailable")
-    )
+    market_geo_map = {
+        "apmc": "district",
+        "division_apmc": "division",
+        "msp": "national_msp",
+        "frp": "national_frp",
+        "state_benchmark": "state_benchmark",
+    }
+    market_geo = market_geo_map.get(market_source_type, "unavailable")
 
     # Water metadata inspection
     water_reliability_known = (
@@ -126,7 +131,9 @@ def compute_confidence(
     if not water_reliability_known:
         limiting_factors.append("Irrigation reliability not specified for irrigated source")
     if factor_scores.get("market") is None:
-        limiting_factors.append("No APMC or MSP price data available for district")
+        limiting_factors.append("No APMC, MSP, FRP, or state market benchmark available for district")
+    elif market_source_type == "division_apmc":
+        limiting_factors.append("Uses same-division APMC hub price (no direct district mandi record for this crop)")
     elif is_stale_market:
         limiting_factors.append("District APMC price snapshot is stale (> 30 days old)")
 

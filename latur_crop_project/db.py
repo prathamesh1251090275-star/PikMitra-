@@ -137,6 +137,16 @@ CREATE TABLE IF NOT EXISTS soil_lab_reports (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS farmer_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone TEXT UNIQUE NOT NULL,
+    full_name TEXT NOT NULL,
+    district TEXT DEFAULT 'Latur',
+    pin_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_login_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS regional_crop_factors (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     region_id INTEGER NOT NULL,
@@ -297,7 +307,27 @@ CREATE INDEX IF NOT EXISTS idx_scores_region ON crop_suitability_scores(region_i
 CREATE INDEX IF NOT EXISTS idx_climate_dist_tehsil_month ON district_climate_monthly(district, tehsil, month);
 CREATE INDEX IF NOT EXISTS idx_weather_dist_date ON weather_observations(district, tehsil, observation_date);
 CREATE INDEX IF NOT EXISTS idx_sync_runs_dataset_time ON api_sync_runs(dataset, started_at);
+CREATE INDEX IF NOT EXISTS idx_farmer_accounts_phone ON farmer_accounts(phone);
 """
+
+
+def ensure_farmer_accounts_table(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure farmer_accounts table exists on existing databases."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS farmer_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT UNIQUE NOT NULL,
+            full_name TEXT NOT NULL,
+            district TEXT DEFAULT 'Latur',
+            pin_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_login_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_farmer_accounts_phone ON farmer_accounts(phone);
+        """
+    )
+    conn.commit()
 
 
 def _parse_date_to_iso(raw_val: Optional[str]) -> Optional[str]:

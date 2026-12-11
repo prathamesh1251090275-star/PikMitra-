@@ -533,7 +533,9 @@ export function deriveCropEconomics(crop, normalizedAcres = 1) {
     (cbScaled?.total?.available ? toFiniteNumber(cbScaled.total.max) : null) ??
     (totalMaxPA !== null ? Math.round(totalMaxPA * acres) : null);
 
+  const activeSource = crop.marketInfo?.activePriceSource;
   const apmcPrice = toFiniteNumber(crop.marketInfo?.avgModal);
+  const refPrice = toFiniteNumber(crop.marketInfo?.referencePrice);
   const mspPrice = toFiniteNumber(crop.mspPrice);
   const baselinePrice = toFiniteNumber(crop.mandiPriceAvg);
 
@@ -541,10 +543,19 @@ export function deriveCropEconomics(crop, normalizedAcres = 1) {
   let priceSourceKind = 'unavailable';
   if (apmcPrice !== null && apmcPrice > 0) {
     referencePrice = apmcPrice;
-    priceSourceKind = 'apmc';
+    priceSourceKind = activeSource === 'division_apmc' ? 'division_apmc' : 'apmc';
+  } else if (activeSource === 'frp' && refPrice !== null && refPrice > 0) {
+    referencePrice = refPrice;
+    priceSourceKind = 'frp';
+  } else if (activeSource === 'state_benchmark' && refPrice !== null && refPrice > 0) {
+    referencePrice = refPrice;
+    priceSourceKind = 'state_benchmark';
   } else if (mspPrice !== null && mspPrice > 0) {
     referencePrice = mspPrice;
     priceSourceKind = 'msp';
+  } else if (refPrice !== null && refPrice > 0) {
+    referencePrice = refPrice;
+    priceSourceKind = crop.marketInfo?.referencePriceType === 'frp_reference' ? 'frp' : 'state_benchmark';
   } else if (baselinePrice !== null && baselinePrice > 0) {
     referencePrice = baselinePrice;
     priceSourceKind = 'baseline';
@@ -615,7 +626,14 @@ export function deriveCropEconomics(crop, normalizedAcres = 1) {
       scenarios = {
         available: true,
         isIndicativeBaseline: true,
-        priceBasis: priceSourceKind === 'msp' ? 'govt_msp_reference' : 'estimated_baseline',
+        priceBasis:
+          priceSourceKind === 'msp'
+            ? 'govt_msp_reference'
+            : priceSourceKind === 'frp'
+              ? 'govt_frp_reference'
+              : priceSourceKind === 'state_benchmark'
+                ? 'state_benchmark_reference'
+                : 'estimated_baseline',
         conservative: buildScenario('conservative', referencePrice, yieldPerAcreMin, totalMaxPA),
         average: buildScenario('average', referencePrice, midYieldPA, midCostPA),
         optimistic: buildScenario('optimistic', referencePrice, yieldPerAcreMax, totalMinPA),

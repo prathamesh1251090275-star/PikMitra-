@@ -705,3 +705,80 @@ test('11. Indicative baseline crops render Econ (Est.) / (अंदाज) pill 
   );
   assert.match(htmlMr, /आर्थिक: 84% • उच्च \(अंदाज\)/);
 });
+
+test('12. deriveCropEconomics and CropDetails recognize division_apmc, frp, and state_benchmark provenance cleanly', () => {
+  const caneFrp = makeCrop({
+    id: 'sugarcane',
+    name_en: 'Sugarcane',
+    name_mr: 'ऊस',
+    mspPrice: null,
+    marketInfo: {
+      status: 'frp_reference',
+      activePriceSource: 'frp',
+      avgModal: null,
+      referencePrice: 3000,
+      referencePriceType: 'frp_reference',
+      sourceLabel_en: 'Statutory Govt FRP floor price (₹3,000)',
+      sourceLabel_mr: 'शासकीय रास्त व किफायतशीर दर FRP (₹3,000)',
+      provenanceType: 'frp_reference',
+    },
+  });
+  caneFrp.mspPrice = null;
+  const econFrp = deriveCropEconomics(caneFrp, 1);
+  assert.equal(econFrp.priceSourceKind, 'frp');
+  assert.equal(econFrp.referencePrice, 3000);
+
+  const capBenchmark = makeCrop({
+    id: 'capsicum',
+    name_en: 'Capsicum',
+    name_mr: 'ढोबळी मिरची',
+    marketInfo: {
+      status: 'state_benchmark_reference',
+      activePriceSource: 'state_benchmark',
+      avgModal: null,
+      referencePrice: 8000,
+      referencePriceType: 'state_benchmark_reference',
+      sourceLabel_en: 'MSAMB Maharashtra Vegetable APMC Benchmark (₹8,000/qtl)',
+      sourceLabel_mr: 'महाराष्ट्र राज्य भाजीपाला / MSAMB संदर्भ दर (₹8,000/क्विं.)',
+      provenanceType: 'state_benchmark_reference',
+    },
+  });
+  capBenchmark.mspPrice = null;
+  const econBench = deriveCropEconomics(capBenchmark, 1);
+  assert.equal(econBench.priceSourceKind, 'state_benchmark');
+  assert.equal(econBench.referencePrice, 8000);
+
+  const divOnion = makeCrop({
+    id: 'onion',
+    name_en: 'Onion',
+    name_mr: 'कांदा',
+    marketInfo: {
+      status: 'division_apmc_fallback',
+      activePriceSource: 'division_apmc',
+      avgModal: 2150,
+      isRegionalFallback: true,
+      fallbackSourceDistrict: 'Solapur',
+      fallbackDivision: 'Pune',
+      sourceLabel_en: 'Solapur APMC (Pune Division Hub • 2026-11-28 • not Pune direct yard)',
+      sourceLabel_mr: 'Solapur APMC (Pune विभाग केंद्र • 2026-11-28 • Pune थेट यार्ड नाही)',
+      provenanceType: 'cached_db',
+    },
+  });
+  const econDiv = deriveCropEconomics(divOnion, 1);
+  assert.equal(econDiv.priceSourceKind, 'division_apmc');
+  assert.equal(econDiv.referencePrice, 2150);
+
+  const detailsFrp = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ crops: [caneFrp], backendCrops: [caneFrp], lang: 'en' })}>
+      <MemoryRouter initialEntries={['/crop/sugarcane']}>
+        <Routes>
+          <Route path="/crop/:name" element={<CropDetails />} />
+        </Routes>
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(detailsFrp, /Statutory Govt FRP floor price/);
+
+  assert.doesNotMatch(translations.en.marketNote, /currently available for Latur and Nagpur/);
+  assert.doesNotMatch(translations.mr.marketNote, /लातूर व नागपूर जिल्ह्यांसाठी उपलब्ध/);
+});

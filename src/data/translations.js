@@ -145,7 +145,7 @@ export const translations = {
     lastUpdated: 'शेवटची नोंद',
     priceRange: 'किमान - कमाल (प्रति क्विंटल)',
     topMandis: 'प्रमुख APMC बाजार',
-    marketNote: 'ताजे मंडी भाव सध्या लातूर व नागपूर जिल्ह्यांसाठी उपलब्ध आहेत. इतर भागांसाठी हमीभाव व सरासरी अंदाज दर्शविला आहे.',
+    marketNote: 'महाराष्ट्रातील सर्व ३६ जिल्ह्यांसाठी स्थानिक APMC मंडी भाव व नोंदी उपलब्ध आहेत; प्रत्यक्ष नोंदी नसलेल्या पिकांसाठी विभागीय APMC केंद्र, शासकीय MSP/FRP आणि राज्य कृषी पणन मंडळाचे (MSAMB) संदर्भ दर दर्शविले आहेत.',
     notSuitableTitle: 'या भागासाठी कमी योग्य',
     notSuitableText: '{crop} पिकाची {district} भागात योग्यता कमी असून स्थानिक क्रम # {rank} आहे. तुमच्या क्षेत्रासाठी उच्च योग्यता असलेल्या पिकांचा विचार करा.',
 
@@ -247,6 +247,9 @@ export const translations = {
     provenanceSeeded: 'नमुना ऐतिहासिक नोंद (थेट API नाही)',
     provenanceHistoricalImport: 'ऐतिहासिक आयात नोंद',
     provenanceMsp: 'हमीभाव (MSP) संदर्भ',
+    provenanceFrp: 'शासकीय FRP संदर्भ',
+    provenanceStateBenchmark: 'राज्य पणन मंडळ (MSAMB) संदर्भ दर',
+    provenanceDivisionApmc: 'विभागीय APMC केंद्र भाव',
     apiConnectedBadge: 'थेट मंडी API जोडलेले',
     apiNotConfiguredBadge: 'थेट API की सेट नाही — जतन केलेल्या नोंदी',
     apiNotConfiguredNote: 'सर्व्हरवर DATA_GOV_IN_API_KEY किंवा CEDA_AGMARKNET_API_KEY सेट नसल्याने थेट मंडी सिंक बंद आहे; सध्या जतन केलेला/नमुना डेटाबेस दिसत आहे.',
@@ -369,7 +372,30 @@ export const translations = {
     tier_high: 'उच्च',
     tier_moderate: 'मध्यम',
     tier_low: 'कमी',
-    soilLabInvalidBanner: 'प्रयोगशाळा चाचणीतील मूल्ये मर्यादेबाहेर आहेत; अचूक शिफारसीसाठी ती दुरुस्त करा किंवा साफ करा.'
+    soilLabInvalidBanner: 'प्रयोगशाळा चाचणीतील मूल्ये मर्यादेबाहेर आहेत; अचूक शिफारसीसाठी ती दुरुस्त करा किंवा साफ करा.',
+
+    // Login & Farmer Authentication
+    loginTitle: 'पीक मित्र',
+    loginSubtitle: 'शेतकऱ्यांचा विश्वासू स्मार्ट पीक व बाजार सल्लागार',
+    loginWelcomeHeading: 'शेतकरी सुरक्षित प्रवेश',
+    loginTabSignIn: 'प्रवेश करा',
+    loginTabRegister: 'नवीन नोंदणी',
+    farmerNameLabel: 'शेतकऱ्याचे पूर्ण नाव',
+    farmerNamePlaceholder: 'उदा. रमेश देशमुख',
+    mobileLabel: 'मोबाईल नंबर (१० अंकी)',
+    mobilePlaceholder: '98XXXXXXXX',
+    pinLabel: 'सुरक्षा पिन (४ ते ६ अंक)',
+    pinPlaceholder: 'तुमचा पिन टाका',
+    confirmPinLabel: 'पिनची पुष्टी करा',
+    confirmPinPlaceholder: 'पुन्हा पिन टाका',
+    selectDistrictLabel: 'तुमचा जिल्हा',
+    signInBtn: 'सुरक्षित प्रवेश करा',
+    signingInBtn: 'तपासणी सुरू आहे...',
+    registerBtn: 'नोंदणी करा व पुढे जा',
+    registeringBtn: 'खाते तयार होत आहे...',
+    loginSecurityNote: 'पिन आधारित सुरक्षित प्रवेश · तुमची माती व शेत माहिती सुरक्षित राहते',
+    signOut: 'बाहेर पडा (लॉग आउट)',
+    signedInAccountLabel: 'नोंदणीकृत शेतकरी खाते'
   },
 
   en: {
@@ -517,7 +543,7 @@ export const translations = {
     lastUpdated: 'Last updated',
     priceRange: 'Min - Max (per quintal)',
     topMandis: 'Top APMC Markets',
-    marketNote: 'Live mandi rates are currently available for Latur and Nagpur districts. Other regions show MSP and average estimates.',
+    marketNote: 'District APMC mandi records cover all 36 Maharashtra districts, with division APMC hubs, Govt MSP/FRP, and MSAMB state benchmarks filling any crop-specific gaps.',
     notSuitableTitle: 'Not Well Suited Here',
     notSuitableText: '{crop} has limited suitability in {district} (local rank #{rank}). Consider higher-scoring crops for your region.',
 
@@ -619,6 +645,9 @@ export const translations = {
     provenanceSeeded: 'Seeded Snapshot (Not Live API)',
     provenanceHistoricalImport: 'Historical Import',
     provenanceMsp: 'Govt MSP Reference',
+    provenanceFrp: 'Govt FRP Reference',
+    provenanceStateBenchmark: 'State MSAMB Benchmark',
+    provenanceDivisionApmc: 'Division APMC Hub Rate',
     apiConnectedBadge: 'Live Mandi API Connected',
     apiNotConfiguredBadge: 'Live API Keys Not Configured — Stored DB',
     apiNotConfiguredNote: 'External mandi API keys (DATA_GOV_IN_API_KEY / CEDA_AGMARKNET_API_KEY) are not configured on the server; displaying stored/seeded records rather than live quotes.',
@@ -741,6 +770,29 @@ export const translations = {
     tier_high: 'high',
     tier_moderate: 'moderate',
     tier_low: 'low',
-    soilLabInvalidBanner: 'Some soil lab values are outside valid ranges; fix or clear them to run Soil Lab precision mode.'
+    soilLabInvalidBanner: 'Some soil lab values are outside valid ranges; fix or clear them to run Soil Lab precision mode.',
+
+    // Login & Farmer Authentication
+    loginTitle: 'Peek Mitra',
+    loginSubtitle: 'Trusted smart crop & mandi advisor for Maharashtra farmers',
+    loginWelcomeHeading: 'Secure Farmer Sign-In',
+    loginTabSignIn: 'Sign In',
+    loginTabRegister: 'New Farmer',
+    farmerNameLabel: 'Farmer Full Name',
+    farmerNamePlaceholder: 'e.g. Ramesh Deshmukh',
+    mobileLabel: 'Mobile Number (10 digits)',
+    mobilePlaceholder: '98XXXXXXXX',
+    pinLabel: 'Security PIN (4–6 digits)',
+    pinPlaceholder: 'Enter your PIN',
+    confirmPinLabel: 'Confirm Security PIN',
+    confirmPinPlaceholder: 'Re-enter your PIN',
+    selectDistrictLabel: 'Your District',
+    signInBtn: 'Sign In Securely',
+    signingInBtn: 'Verifying...',
+    registerBtn: 'Create Account & Continue',
+    registeringBtn: 'Creating Account...',
+    loginSecurityNote: 'PIN-protected access · Your soil & farm records stay private',
+    signOut: 'Sign Out',
+    signedInAccountLabel: 'Registered Farmer Account'
   }
 };

@@ -8,6 +8,47 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function loadLocalEnvFile(envPath: string): void {
+  if (!fs.existsSync(envPath)) return;
+  let content: string;
+  try {
+    content = fs.readFileSync(envPath, 'utf8');
+  } catch {
+    return;
+  }
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const line = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+
+    const key = line.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const commentIdx = value.indexOf(' #');
+      if (commentIdx !== -1) {
+        value = value.slice(0, commentIdx).trim();
+      }
+    }
+
+    const existing = process.env[key];
+    if (existing === undefined || existing.trim() === '') {
+      process.env[key] = value;
+    }
+  }
+}
+
+loadLocalEnvFile(path.join(__dirname, '.env'));
+
 function parseEnvStr(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
@@ -139,7 +180,8 @@ function startPythonServer(): void {
     restartTimer = null;
   }
 
-  const pythonBin = parseEnvStr(process.env.PYTHON_BIN) || 'python3';
+  const defaultPythonBin = process.platform === 'win32' ? 'python' : 'python3';
+  const pythonBin = parseEnvStr(process.env.PYTHON_BIN) || defaultPythonBin;
   const args = ['-m', 'latur_crop_project.api.main', '--host', '127.0.0.1', '--port', String(PYTHON_API_PORT)];
   const customDbPath = parseEnvStr(process.env.DB_PATH);
   if (customDbPath) {

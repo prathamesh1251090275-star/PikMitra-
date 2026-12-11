@@ -18,6 +18,8 @@ from ..config import (
     AGRONOMIC_WEIGHTS,
     COVERAGE_RELIABILITY_FACTORS,
     DB_PATH,
+    DISTRICT_TO_DIVISION,
+    DIVISION_CLIMATE_ALIASES,
     HIGH_SUITABILITY_THRESHOLD,
     HYBRID_WEIGHTS,
     MIN_AGRONOMIC_WEIGHT_COVERAGE,
@@ -63,6 +65,48 @@ def normalize_land_to_acres(land_area: float, land_unit: str) -> float:
     if unit == "hectare":
         return area * 2.471
     return area
+
+
+def _resolve_agro_division(region: Dict[str, Any]) -> Optional[str]:
+    div = region.get("division")
+    if div and div in DIVISION_CLIMATE_ALIASES:
+        return DIVISION_CLIMATE_ALIASES[div]
+    dist = region.get("district")
+    if dist and dist in DISTRICT_TO_DIVISION:
+        return DISTRICT_TO_DIVISION[dist]
+    return None
+
+
+def _select_division_hub_rows(
+    cand_prices: Dict[str, List[Dict[str, Any]]],
+    cand_history: Dict[str, List[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """Select the single best peer APMC hub district within the same agro-climatic division."""
+    priority = {"live_api": 3, "cached_api": 2, "cached_db": 1, "historical_import": 1}
+    all_districts = sorted(set(cand_prices.keys()) | set(cand_history.keys()))
+    best_choice: Optional[Dict[str, Any]] = None
+    best_rank = (-1, "", "")
+
+    for cand_dist in all_districts:
+        p_rows = cand_prices.get(cand_dist, [])
+        h_rows = cand_history.get(cand_dist, [])
+        valid_rows = [
+            r for r in (p_rows + h_rows)
+            if r.get("modal_price") is not None and float(r.get("modal_price") or 0) > 0
+        ]
+        if not valid_rows:
+            continue
+        max_prov = max(priority.get(str(r.get("provenance_type") or "cached_db"), 1) for r in valid_rows)
+        max_obs = max(str(r.get("observation_date") or "") for r in valid_rows)
+        rank_tuple = (max_prov, max_obs, cand_dist)
+        if rank_tuple > best_rank:
+            best_rank = rank_tuple
+            best_choice = {
+                "district": cand_dist,
+                "price_rows": p_rows,
+                "hist_rows": h_rows,
+            }
+    return best_choice
 
 
 def _status_text(val: Optional[float], kind: str = "general") -> Dict[str, str]:
@@ -187,6 +231,45 @@ class HybridRecommendationEngine:
             grouped.setdefault(r["crop_id"], []).append(dict(r))
         return grouped
 
+    def _fetch_division_prices(
+        self,
+        conn: sqlite3.Connection,
+        agro_division: Optional[str],
+        exclude_district: str,
+    ) -> tuple:
+        if not agro_division:
+            return {}, {}
+        peer_districts = sorted({
+            d for d, div in DISTRICT_TO_DIVISION.items()
+            if div == agro_division and d.lower() != exclude_district.lower()
+        })
+        if not peer_districts:
+            return {}, {}
+        placeholders = ",".join("?" for _ in peer_districts)
+        div_prices: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        p_rows = conn.execute(
+            f"SELECT * FROM price_data WHERE district IN ({placeholders})",
+            peer_districts,
+        ).fetchall()
+        for r in p_rows:
+            div_prices.setdefault(r["crop_id"], {}).setdefault(r["district"], []).append(dict(r))
+
+        div_hist: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        try:
+            h_rows = conn.execute(
+                f"""
+                SELECT * FROM mandi_price_history
+                WHERE district IN ({placeholders})
+                ORDER BY observation_date DESC, retrieved_at DESC
+                """,
+                peer_districts,
+            ).fetchall()
+            for r in h_rows:
+                div_hist.setdefault(r["crop_id"], {}).setdefault(r["district"], []).append(dict(r))
+        except sqlite3.OperationalError:
+            pass
+        return div_prices, div_hist
+
     def recommend(
         self,
         district: str = "Latur",
@@ -226,12 +309,14 @@ class HybridRecommendationEngine:
             region_id = region.get("region_id")
             resolved_district = region["district"]
             resolved_tehsil = region["tehsil"]
+            agro_division = _resolve_agro_division(region)
 
             crops = self._fetch_crops(conn)
             regional_soil_row = self._fetch_regional_soil(conn, region_id)
             ext_map = self._fetch_ext_factors(conn, region_id)
             prices_map = self._fetch_prices_by_district(conn, resolved_district)
             history_prices_map = self._fetch_price_history_by_district(conn, resolved_district)
+            div_prices_map, div_history_map = self._fetch_division_prices(conn, agro_division, resolved_district)
             resolved_weather_data = (
                 weather_data
                 if weather_data is not None
@@ -375,12 +460,28 @@ class HybridRecommendationEngine:
                 history_score = 88.0
 
             # 6. Economic Potential & Market Profitability (strictly decoupled from Agronomic Suitability)
+            regional_fallback_meta = None
+            if not price_rows and not hist_price_rows and agro_division:
+                hub = _select_division_hub_rows(
+                    div_prices_map.get(cid, {}),
+                    div_history_map.get(cid, {}),
+                )
+                if hub is not None:
+                    price_rows = hub["price_rows"]
+                    hist_price_rows = hub["hist_rows"]
+                    regional_fallback_meta = {
+                        "source_district": hub["district"],
+                        "division": agro_division,
+                    }
+
             market_res = score_market(
                 crop=crop,
                 district=resolved_district,
                 price_rows=price_rows,
                 normalized_acres=normalized_acres,
                 historical_rows=hist_price_rows,
+                regional_fallback_meta=regional_fallback_meta,
+                allow_non_msp_reference=(agro_division is not None),
             )
 
             factor_scores: Dict[str, Optional[float]] = {
