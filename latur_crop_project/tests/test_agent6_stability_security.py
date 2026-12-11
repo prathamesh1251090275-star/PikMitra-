@@ -33,7 +33,7 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
             info = ensure_database_initialized(db_path)
             self.assertFalse(info["existed"])
             self.assertTrue(info["seeded"])
-            self.assertEqual(info["applied_migrations"], [1, 2, 3])
+            self.assertEqual(info["applied_migrations"], [1, 2, 3, 4])
 
             health = check_db_health(db_path)
             self.assertTrue(health["ok"])
@@ -119,7 +119,7 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
             self.assertEqual(get_schema_version(conn), 0)
 
             applied = migrate_database(conn)
-            self.assertEqual(applied, [1, 2, 3])
+            self.assertEqual(applied, [1, 2, 3, 4])
             self.assertEqual(get_schema_version(conn), SCHEMA_VERSION)
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(soil_lab_reports)").fetchall()}
             self.assertIn("owner_token_hash", cols)

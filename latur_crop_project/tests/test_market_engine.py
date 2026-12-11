@@ -214,11 +214,12 @@ class MarketEngineTestCase(unittest.TestCase):
             seed_database(db_a)
             seed_database(db_b)
 
-            # Remove all market prices & MSP in db_b for soybean; make jowar ultra-weak market
+            # Remove all market prices & MSP in db_b for soybean; also clear mandi_price_avg for gram; make jowar ultra-weak market
             conn = get_connection(db_b)
             conn.execute("DELETE FROM price_data")
             conn.execute("DELETE FROM mandi_price_history")
             conn.execute("UPDATE crops SET msp_price = NULL WHERE crop_id = 'soybean'")
+            conn.execute("UPDATE crops SET msp_price = NULL, mandi_price_avg = NULL WHERE crop_id = 'gram'")
             conn.execute(
                 """
                 INSERT INTO price_data (district, crop_id, market_name, observation_date, latest_date, min_price, max_price, modal_price, provenance_type)
@@ -236,15 +237,24 @@ class MarketEngineTestCase(unittest.TestCase):
 
             soy_a = next(c for c in res_a["recommendations"] if c["crop_id"] == "soybean")
             soy_b = next(c for c in res_b["recommendations"] if c["crop_id"] == "soybean")
+            gram_b = next(c for c in res_b["recommendations"] if c["crop_id"] == "gram")
             jowar_a = next(c for c in res_a["recommendations"] if c["crop_id"] == "jowar")
             jowar_b = next(c for c in res_b["recommendations"] if c["crop_id"] == "jowar")
 
-            # Unavailable market does NOT mark soybean unsuitable or shift agronomic_score
-            self.assertIsNone(soy_b["economic_score"])
+            # Missing APMC/MSP keeps factors.market=None & marketInfo.status=unavailable, uses indicative baseline economic_score, and NEVER alters agronomy
+            self.assertIsNone(soy_b["factors"]["market"])
             self.assertEqual(soy_b["marketInfo"]["status"], "unavailable")
+            self.assertIsNotNone(soy_b["economic_score"])
+            self.assertTrue(soy_b["economic_potential"]["isIndicativeEstimate"])
+            self.assertEqual(soy_b["economic_potential"]["status"], "indicative_baseline")
             self.assertEqual(soy_a["agronomic_score"], soy_b["agronomic_score"])
             self.assertEqual(soy_a["suitability_score"], soy_b["suitability_score"])
             self.assertFalse(soy_b["notSuitable"])
+
+            # When APMC, MSP, AND catalog baseline price are all absent, economic_score is None
+            self.assertIsNone(gram_b["economic_score"])
+            self.assertEqual(gram_b["marketInfo"]["status"], "unavailable")
+            self.assertFalse(gram_b["notSuitable"])
 
             # Ultra-weak market lowers economic_score sharply, NEVER lowers agronomic_score or flips notSuitable
             self.assertLess(jowar_b["economic_score"], jowar_a["economic_score"])

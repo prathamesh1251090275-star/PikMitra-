@@ -7,7 +7,7 @@ import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from .config import DB_PATH
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def get_connection(db_path: Optional[str] = None, require_existing: bool = False) -> sqlite3.Connection:
@@ -223,14 +223,80 @@ CREATE TABLE IF NOT EXISTS crop_suitability_scores (
     UNIQUE(region_id, crop_id)
 );
 
+CREATE TABLE IF NOT EXISTS district_climate_monthly (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    region_id INTEGER,
+    district TEXT NOT NULL,
+    tehsil TEXT NOT NULL DEFAULT '',
+    month INTEGER NOT NULL CHECK(month >= 1 AND month <= 12),
+    rain_mm REAL,
+    temp_min REAL,
+    temp_max REAL,
+    dry_spell_risk REAL,
+    data_source TEXT NOT NULL,
+    climate_type TEXT NOT NULL DEFAULT 'observed_weather',
+    geographic_resolution TEXT NOT NULL DEFAULT 'district',
+    observation_window TEXT,
+    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(district, tehsil, month, data_source)
+);
+
+CREATE TABLE IF NOT EXISTS weather_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    region_id INTEGER,
+    district TEXT NOT NULL,
+    tehsil TEXT NOT NULL DEFAULT '',
+    observation_date TEXT NOT NULL,
+    temp_min REAL,
+    temp_max REAL,
+    precip_mm REAL,
+    data_source TEXT NOT NULL,
+    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(district, tehsil, observation_date, data_source)
+);
+
+CREATE TABLE IF NOT EXISTS api_sync_state (
+    sync_key TEXT PRIMARY KEY,
+    dataset TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    last_cursor TEXT,
+    last_observation_date TEXT,
+    last_synced_at TEXT,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    error_message TEXT,
+    records_fetched INTEGER NOT NULL DEFAULT 0,
+    records_upserted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS api_sync_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    dataset TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    records_fetched INTEGER NOT NULL DEFAULT 0,
+    records_upserted INTEGER NOT NULL DEFAULT 0,
+    details_json TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_regions_dist_tehsil ON regions(district, tehsil);
 CREATE INDEX IF NOT EXISTS idx_soil_region ON soil_data(region_id);
 CREATE INDEX IF NOT EXISTS idx_rcf_region ON regional_crop_factors(region_id);
 CREATE INDEX IF NOT EXISTS idx_price_dist_crop ON price_data(district, crop_id);
+CREATE INDEX IF NOT EXISTS idx_price_dist_market ON price_data(district, market_name);
 CREATE INDEX IF NOT EXISTS idx_hist_dist_crop_date ON mandi_price_history(district, crop_id, observation_date);
+CREATE INDEX IF NOT EXISTS idx_hist_state_dist_date ON mandi_price_history(state, district, observation_date);
 CREATE INDEX IF NOT EXISTS idx_hist_obs_date ON mandi_price_history(observation_date);
 CREATE INDEX IF NOT EXISTS idx_cache_expires ON mandi_api_cache(expires_at);
 CREATE INDEX IF NOT EXISTS idx_scores_region ON crop_suitability_scores(region_id);
+CREATE INDEX IF NOT EXISTS idx_climate_dist_tehsil_month ON district_climate_monthly(district, tehsil, month);
+CREATE INDEX IF NOT EXISTS idx_weather_dist_date ON weather_observations(district, tehsil, observation_date);
+CREATE INDEX IF NOT EXISTS idx_sync_runs_dataset_time ON api_sync_runs(dataset, started_at);
 """
 
 
@@ -363,10 +429,85 @@ def _migration_v3_farmer_report_ownership(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_soil_reports_owner ON soil_lab_reports(owner_token_hash)")
 
 
+def _migration_v4_api_driven_datasets(conn: sqlite3.Connection) -> None:
+    """Add climate/weather API storage and incremental API sync state tables idempotently."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS district_climate_monthly (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            region_id INTEGER,
+            district TEXT NOT NULL,
+            tehsil TEXT NOT NULL DEFAULT '',
+            month INTEGER NOT NULL CHECK(month >= 1 AND month <= 12),
+            rain_mm REAL,
+            temp_min REAL,
+            temp_max REAL,
+            dry_spell_risk REAL,
+            data_source TEXT NOT NULL,
+            climate_type TEXT NOT NULL DEFAULT 'observed_weather',
+            geographic_resolution TEXT NOT NULL DEFAULT 'district',
+            observation_window TEXT,
+            retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(district, tehsil, month, data_source)
+        );
+
+        CREATE TABLE IF NOT EXISTS weather_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            region_id INTEGER,
+            district TEXT NOT NULL,
+            tehsil TEXT NOT NULL DEFAULT '',
+            observation_date TEXT NOT NULL,
+            temp_min REAL,
+            temp_max REAL,
+            precip_mm REAL,
+            data_source TEXT NOT NULL,
+            retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(district, tehsil, observation_date, data_source)
+        );
+
+        CREATE TABLE IF NOT EXISTS api_sync_state (
+            sync_key TEXT PRIMARY KEY,
+            dataset TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            last_cursor TEXT,
+            last_observation_date TEXT,
+            last_synced_at TEXT,
+            status TEXT NOT NULL,
+            error_code TEXT,
+            error_message TEXT,
+            records_fetched INTEGER NOT NULL DEFAULT 0,
+            records_upserted INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS api_sync_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            dataset TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error_code TEXT,
+            records_fetched INTEGER NOT NULL DEFAULT 0,
+            records_upserted INTEGER NOT NULL DEFAULT 0,
+            details_json TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_price_dist_market ON price_data(district, market_name);
+        CREATE INDEX IF NOT EXISTS idx_hist_state_dist_date ON mandi_price_history(state, district, observation_date);
+        CREATE INDEX IF NOT EXISTS idx_climate_dist_tehsil_month ON district_climate_monthly(district, tehsil, month);
+        CREATE INDEX IF NOT EXISTS idx_weather_dist_date ON weather_observations(district, tehsil, observation_date);
+        CREATE INDEX IF NOT EXISTS idx_sync_runs_dataset_time ON api_sync_runs(dataset, started_at);
+        """
+    )
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (1, "initial_core_schema", _migration_v1_initial_core_schema),
     (2, "soil_and_price_provenance_columns", _migration_v2_soil_and_price_provenance),
     (3, "farmer_report_ownership", _migration_v3_farmer_report_ownership),
+    (4, "api_driven_datasets_and_sync_state", _migration_v4_api_driven_datasets),
 ]
 
 

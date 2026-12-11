@@ -274,7 +274,7 @@ export default function CheckCrop() {
                   <div style={{ fontSize: '0.68rem', color: '#4A148C', fontWeight: 700 }}>{t('economicPotentialLabel')}</div>
                   <strong style={{ fontSize: '0.95rem', color: '#4A148C' }}>
                     {crop.economic_score !== null && crop.economic_score !== undefined
-                      ? `${formatScoreValue(crop.economic_score)}${formatEconomicPotentialTier(crop.economic_potential, lang, t) ? ` (${formatEconomicPotentialTier(crop.economic_potential, lang, t)})` : ''}`
+                      ? `${formatScoreValue(crop.economic_score)}${formatEconomicPotentialTier(crop.economic_potential, lang, t) ? ` (${formatEconomicPotentialTier(crop.economic_potential, lang, t)})` : ''}${crop.economic_potential?.isIndicativeEstimate ? ` • ${lang === 'mr' ? 'अंदाज' : 'Est.'}` : ''}`
                       : t('unavailableLabel')}
                   </strong>
                 </div>

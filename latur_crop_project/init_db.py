@@ -32,18 +32,22 @@ def seed_reference_data(conn: sqlite3.Connection) -> Dict[str, int]:
     # 1. Load geocoded tehsils + locations.js -> UPSERT regions (preserving region_id)
     geo_path = os.path.join(PROJECT_ROOT, "latur_crop_project", "geocoded_tehsils.json")
     geo_map: Dict[tuple, Dict[str, Any]] = {}
+    geo_dist_fallback: Dict[str, Dict[str, Any]] = {}
     if os.path.exists(geo_path):
         with open(geo_path, "r", encoding="utf-8") as f:
             for item in json.load(f):
-                key = (item.get("district", "").strip(), item.get("tehsil", "").strip())
-                geo_map[key] = item
+                d_name = item.get("district", "").strip()
+                t_name = item.get("tehsil", "").strip()
+                geo_map[(d_name, t_name)] = item
+                if d_name and d_name not in geo_dist_fallback and item.get("latitude") is not None:
+                    geo_dist_fallback[d_name] = item
 
     tehsils_by_dist = _load_js_export("src/data/locations.js", "TEHSILS_BY_DISTRICT")
     region_rows_upsert = []
     for district, tehsil_list in tehsils_by_dist.items():
         for t in tehsil_list:
             tehsil_id = t["id"]
-            geo = geo_map.get((district, tehsil_id)) or geo_map.get((district, district)) or {}
+            geo = geo_map.get((district, tehsil_id)) or geo_map.get((district, district)) or geo_dist_fallback.get(district) or {}
             division = geo.get("division") or DISTRICT_TO_DIVISION.get(district, "Marathwada")
             lat = geo.get("latitude")
             lon = geo.get("longitude")

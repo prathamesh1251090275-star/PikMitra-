@@ -24,6 +24,7 @@ import {
   buildOfflineDemoCrops,
   buildRecommendationPayload,
   createRequestSequence,
+  deriveCropEconomics,
   deriveRecommendationState,
   extractSoilProvenance,
   formatCriticalConstraint,
@@ -39,7 +40,7 @@ import CheckCrop from '../pages/CheckCrop.jsx';
 import CropDetails from '../pages/CropDetails.jsx';
 import Compare from '../pages/Compare.jsx';
 import FindCropForm from '../pages/FindCropForm.jsx';
-import Market from '../pages/Market.jsx';
+import Home from '../pages/Home.jsx';
 import RadialGauge from '../components/RadialGauge.jsx';
 
 function makeTranslator(lang = 'en') {
@@ -175,11 +176,7 @@ function makeContextValue(overrides = {}) {
     isOfflineDemoActive: Boolean(overrides.isOfflineDemoActive),
     enableOfflineDemo: () => {},
     disableOfflineDemo: () => {},
-    districtMandi: {},
-    marketMeta: { dateStatus: 'available', sync: null, message: null },
-    fetchDistrictMarket: async () => ({}),
-    fetchMarketHistory: async () => ({}),
-    refreshMandiPrices: async () => ({}),
+    fetchDistrictWeather: async () => null,
     bookmarks: [],
     toggleBookmark: () => {},
     history: [],
@@ -625,143 +622,86 @@ test('8. Backend object contracts (critical_constraints & economic_potential) an
   assert.match(detailsHtml, /High water-demand crop is unsuitable without supplemental irrigation/);
 });
 
-test('9. Market page distinguishes seeded snapshots from live API, displays API config status, freshness age, and bilingual preset filters', () => {
-  const seededMarketMap = {
-    soybean: {
-      cropId: 'soybean',
-      avgModal: 4950,
-      minModal: 4700,
-      maxModal: 5150,
-      mspPrice: 4892,
-      observationDate: '2026-09-02',
-      retrievedAt: '2026-09-02T09:00:00Z',
-      freshnessStatus: 'stale',
-      priceAgeDays: 96,
-      isStale: true,
-      provenanceType: 'cached_db',
-      originType: 'seeded',
-      isSeeded: true,
-      dataSource: 'Agmarknet APMC (Seeded Snapshot)',
-    },
-  };
-  const notConfiguredMeta = {
-    dateStatus: 'available',
-    sync: {
-      status: 'api_not_configured',
-      source_used: 'cached_db',
-      pipeline: 'current_or_date',
-      provider: null,
-    },
-    apiStatus: {
-      configuredProviders: [],
-      isConnected: false,
-      status: 'api_not_configured',
-      hasSeededRecords: true,
-    },
-    message: null,
-  };
-
-  const enHtml = renderToStaticMarkup(
-    <FarmContext.Provider
-      value={makeContextValue({
-        lang: 'en',
-        districtMandi: seededMarketMap,
-        marketMeta: notConfiguredMeta,
-      })}
-    >
-      <MemoryRouter initialEntries={['/market']}>
-        <Market />
+test('9. Home omits removed Market Explorer card and CropDetails renders 3 tabs with real costs, profit, MSP & Peak Arrivals cleanly', () => {
+  const homeHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'en' })}>
+      <MemoryRouter initialEntries={['/']}>
+        <Home />
       </MemoryRouter>
     </FarmContext.Provider>
   );
-  assert.match(enHtml, /data-testid="market-api-status-banner"/);
-  assert.match(enHtml, /Live API Keys Not Configured/);
-  assert.match(enHtml, /Seeded Snapshot \(Not Live API\)/);
-  assert.match(enHtml, /96d old/);
-  assert.match(enHtml, /Observation Date: 2026-09-02/);
-  assert.match(enHtml, /Server Synced: 2026-09-02/);
-  assert.match(enHtml, /180d/);
-  assert.doesNotMatch(enHtml, /Live External API/);
+  assert.match(homeHtml, /Find Crop For Me/);
+  assert.match(homeHtml, /Smart Soil Lab/);
+  assert.doesNotMatch(homeHtml, /Mandi Market Explorer/);
+  assert.doesNotMatch(homeHtml, /\/market/);
 
-  const mrHtml = renderToStaticMarkup(
-    <FarmContext.Provider
-      value={makeContextValue({
-        lang: 'mr',
-        districtMandi: seededMarketMap,
-        marketMeta: notConfiguredMeta,
-      })}
-    >
-      <MemoryRouter initialEntries={['/market']}>
-        <Market />
+  const detailsHtml = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ lang: 'en', soilLabData: { ph: 7.2, ec: 0.4 } })}>
+      <MemoryRouter initialEntries={['/crop/soybean']}>
+        <Routes>
+          <Route path="/crop/:name" element={<CropDetails />} />
+        </Routes>
       </MemoryRouter>
     </FarmContext.Provider>
   );
-  assert.match(mrHtml, /नमुना ऐतिहासिक नोंद \(थेट API नाही\)/);
-  assert.match(mrHtml, /थेट API की सेट नाही/);
-  assert.match(mrHtml, /१८० दिवस/);
+  assert.match(detailsHtml, /General Info/);
+  assert.match(detailsHtml, /Technical Info/);
+  assert.match(detailsHtml, /Cost &amp; Profit/);
+  assert.match(detailsHtml, /5,708/);
+  assert.match(detailsHtml, /25,500/);
+  assert.match(detailsHtml, /View Full Cost &amp; Profit Breakdown/);
+  assert.match(detailsHtml, /Peak Market Arrival/);
+  assert.match(detailsHtml, /October to December/);
+  assert.doesNotMatch(detailsHtml, /Live Agri Advisories &amp; Scheme Updates/);
+  assert.doesNotMatch(detailsHtml, /Not recorded/);
+  assert.doesNotMatch(detailsHtml, /₹\s*-\s*</);
 });
 
-test('10. Market page shows user-friendly rate_limited, upstream_unreachable, and not_configured banners in English & Marathi without leaking raw errors', () => {
-  const rateLimitedMeta = {
-    dateStatus: 'available',
-    sync: {
-      status: 'api_error_fallback',
-      error_code: 'rate_limited',
-      retry_after_seconds: 120,
-      source_used: 'cached_db',
-      fallback_reason: 'CEDA: HTTP Error 429: Too Many Requests; data.gov.in: [Errno 111] Connection refused',
-    },
-    apiStatus: { configuredProviders: ['ceda_agmarknet'], isConnected: false, status: 'error_fallback' },
-  };
-
-  const enRateHtml = renderToStaticMarkup(
-    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: rateLimitedMeta })}>
-      <MemoryRouter initialEntries={['/market?crop=cotton']}>
-        <Market />
-      </MemoryRouter>
-    </FarmContext.Provider>
-  );
-  assert.match(enRateHtml, /rate limit reached \(HTTP 429\)/);
-  assert.match(enRateHtml, /~120s/);
-  assert.doesNotMatch(enRateHtml, /Errno 111/);
-
-  const mrRateHtml = renderToStaticMarkup(
-    <FarmContext.Provider value={makeContextValue({ lang: 'mr', marketMeta: rateLimitedMeta })}>
-      <MemoryRouter initialEntries={['/market?crop=cotton']}>
-        <Market />
-      </MemoryRouter>
-    </FarmContext.Provider>
-  );
-  assert.match(mrRateHtml, /तात्पुरती मर्यादा आली आहे/);
-  assert.doesNotMatch(mrRateHtml, /Errno 111/);
-
-  const notConfiguredBackendStatusMeta = {
-    dateStatus: 'available',
-    sync: { status: 'not_configured', error_code: 'api_not_configured', source_used: 'cached_db' },
-    apiStatus: { configuredProviders: [], isConnected: false, status: 'not_configured' },
-  };
-  const notCfgHtml = renderToStaticMarkup(
-    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: notConfiguredBackendStatusMeta })}>
-      <MemoryRouter initialEntries={['/market']}>
-        <Market />
-      </MemoryRouter>
-    </FarmContext.Provider>
-  );
-  assert.match(notCfgHtml, /Live API Keys Not Configured/);
-
-  const unreachableMeta = {
-    dateStatus: 'available',
-    sync: { status: 'api_error_fallback', error_code: 'upstream_unreachable', source_used: 'cached_db' },
-    apiStatus: { configuredProviders: ['data_gov_in'], isConnected: false, status: 'error_fallback' },
-  };
-  const unreachHtml = renderToStaticMarkup(
-    <FarmContext.Provider value={makeContextValue({ lang: 'en', marketMeta: unreachableMeta })}>
-      <MemoryRouter initialEntries={['/market']}>
-        <Market />
-      </MemoryRouter>
-    </FarmContext.Provider>
-  );
-  assert.match(unreachHtml, /temporarily unreachable/);
+test('10. deriveCropEconomics computes scaled sowing/maintenance/total costs, revenue, profit, ROI, and scenarios from catalog baseline', () => {
+  const soybean = CROPS_DATA.find((c) => c.id === 'soybean');
+  const econ = deriveCropEconomics(soybean, 2);
+  assert.equal(econ.sowingArea.available, true);
+  assert.equal(econ.maintArea.available, true);
+  assert.equal(econ.areaCostMin, 25500);
+  assert.equal(econ.areaCostMax, 34500);
+  assert.equal(econ.areaYieldMin, 15.2);
+  assert.equal(econ.areaYieldMax, 20.6);
+  assert.ok(econ.areaRevenueMin > 80000);
+  assert.ok(econ.areaProfitMin > 50000);
+  assert.ok(econ.roiPercent > 100);
+  assert.equal(econ.scenarios.available, true);
+  assert.ok(econ.scenarios.average.areaNetProfit > 50000);
 });
 
+test('11. Indicative baseline crops render Econ (Est.) / (अंदाज) pill cleanly instead of Market: Unavailable', () => {
+  const estCrop = makeCrop({
+    id: 'mosambi',
+    name_en: 'Mosambi',
+    name_mr: 'मोसंबी',
+    economic_score: 84,
+    economic_potential: { score: 84, tier: 'high', isIndicativeEstimate: true, reliability: 'low' },
+    missing_data: ['market'],
+    marketInfo: { status: 'unavailable', isStale: false },
+  });
+  estCrop.factors.market = null;
 
+  const htmlEn = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ crops: [estCrop], backendCrops: [estCrop], lang: 'en' })}>
+      <MemoryRouter>
+        <Recommendations />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(htmlEn, /Econ: 84% • high \(Est\.\)/);
+  assert.match(htmlEn, /Local APMC\/MSP/);
+  assert.doesNotMatch(htmlEn, /Market: Unavailable/);
+
+  const htmlMr = renderToStaticMarkup(
+    <FarmContext.Provider value={makeContextValue({ crops: [estCrop], backendCrops: [estCrop], lang: 'mr' })}>
+      <MemoryRouter>
+        <Recommendations />
+      </MemoryRouter>
+    </FarmContext.Provider>
+  );
+  assert.match(htmlMr, /आर्थिक: 84% • उच्च \(अंदाज\)/);
+});

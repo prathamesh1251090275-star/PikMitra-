@@ -159,31 +159,43 @@ export function partitionRecommendations(cropsList) {
 export function buildOfflineDemoCrops(catalogCrops, normalizedAcres = 1) {
   const list = Array.isArray(catalogCrops) ? catalogCrops : [];
   const acres = Number(normalizedAcres) > 0 ? Number(normalizedAcres) : 1;
-  return list.map((c, idx) => ({
-    ...c,
-    recommendation_status: c.notSuitable ? 'unsuitable' : 'moderately_suitable',
-    is_confirmed_recommendation: !c.notSuitable,
-    isOfflineDemo: true,
-    agronomic_score: c.score ?? null,
-    suitability_score: c.score ?? null,
-    economic_score: c.factors?.market ?? null,
-    confidence: 'low',
-    data_coverage_percent: 0,
-    agronomic_coverage_percent: 0,
-    missing_data: ['live_backend_unavailable'],
-    critical_constraints: [],
-    reasons: ['Static offline demo baseline (not live backend scoring)'],
-    reasons_mr: ['ऑफलाइन डेमो नमुना माहिती (थेट सर्व्हर गुणांक नाही)'],
-    areaProfitMin: Math.round((c.profitMin || 0) * acres),
-    areaProfitMax: Math.round((c.profitMax || 0) * acres),
-    areaCostMin: Math.round((c.totalCostMin || 0) * acres),
-    areaCostMax: Math.round((c.totalCostMax || 0) * acres),
-    areaRevenueMin: Math.round((c.revenueMin || 0) * acres),
-    areaRevenueMax: Math.round((c.revenueMax || 0) * acres),
-    areaYieldMin: Number(((c.yieldPerAcreMin || 0) * acres).toFixed(1)),
-    areaYieldMax: Number(((c.yieldPerAcreMax || 0) * acres).toFixed(1)),
-    rank: c.rank || idx + 1,
-  }));
+  return list.map((c, idx) => {
+    const midCost = ((Number(c.totalCostMin) || 0) + (Number(c.totalCostMax) || 0)) / 2;
+    const midProfit = ((Number(c.profitMin) || 0) + (Number(c.profitMax) || 0)) / 2;
+    const roiRatio = midCost > 0 ? midProfit / Math.max(1000, midCost) : 0;
+    const derivedEcon = c.factors?.market ?? (
+      midCost > 0
+        ? Math.round(Math.max(25, Math.min(95, (roiRatio <= 0 ? 42 + roiRatio * 20 : 45 + 50 * (1 - Math.exp(-0.85 * roiRatio))) - 5)))
+        : null
+    );
+    const econTier = derivedEcon === null ? 'unavailable' : (derivedEcon >= 78 ? 'high' : derivedEcon >= 60 ? 'moderate' : 'low');
+    return {
+      ...c,
+      recommendation_status: c.notSuitable ? 'unsuitable' : 'moderately_suitable',
+      is_confirmed_recommendation: !c.notSuitable,
+      isOfflineDemo: true,
+      agronomic_score: c.score ?? null,
+      suitability_score: c.score ?? null,
+      economic_score: derivedEcon,
+      economic_potential: derivedEcon !== null ? { score: derivedEcon, tier: econTier, isIndicativeEstimate: true, reliability: 'low' } : { score: null, tier: 'unavailable' },
+      confidence: 'low',
+      data_coverage_percent: 0,
+      agronomic_coverage_percent: 0,
+      missing_data: ['live_backend_unavailable'],
+      critical_constraints: [],
+      reasons: ['Static offline demo baseline (not live backend scoring)'],
+      reasons_mr: ['ऑफलाइन डेमो नमुना माहिती (थेट सर्व्हर गुणांक नाही)'],
+      areaProfitMin: Math.round((c.profitMin || 0) * acres),
+      areaProfitMax: Math.round((c.profitMax || 0) * acres),
+      areaCostMin: Math.round((c.totalCostMin || 0) * acres),
+      areaCostMax: Math.round((c.totalCostMax || 0) * acres),
+      areaRevenueMin: Math.round((c.revenueMin || 0) * acres),
+      areaRevenueMax: Math.round((c.revenueMax || 0) * acres),
+      areaYieldMin: Number(((c.yieldPerAcreMin || 0) * acres).toFixed(1)),
+      areaYieldMax: Number(((c.yieldPerAcreMax || 0) * acres).toFixed(1)),
+      rank: c.rank || idx + 1,
+    };
+  });
 }
 
 export function deriveRecommendationState({
@@ -416,3 +428,225 @@ export function extractSoilProvenance(crop, backendMeta, t) {
   const provKey = rawSource ? PROVENANCE_TRANSLATION_MAP[rawSource] : null;
   return { sourceLabel: provKey ? t(provKey) : rawSource, date };
 }
+
+function toFiniteNumber(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function deriveCropEconomics(crop, normalizedAcres = 1) {
+  const acres = Number(normalizedAcres) > 0 ? Number(normalizedAcres) : 1;
+  if (!crop || typeof crop !== 'object') {
+    return {
+      acres,
+      areaYieldMin: null,
+      areaYieldMax: null,
+      sowingPerAcre: { min: null, max: null, available: false },
+      maintPerAcre: { min: null, max: null, available: false },
+      totalPerAcre: { min: null, max: null, available: false },
+      sowingArea: { min: null, max: null, available: false },
+      maintArea: { min: null, max: null, available: false },
+      areaCostMin: null,
+      areaCostMax: null,
+      referencePrice: null,
+      priceSourceKind: 'unavailable',
+      areaRevenueMin: null,
+      areaRevenueMax: null,
+      areaProfitMin: null,
+      areaProfitMax: null,
+      perAcreProfitMin: null,
+      perAcreProfitMax: null,
+      roiPercent: null,
+      scenarios: { available: false },
+      itemizedNote: '',
+    };
+  }
+
+  const yieldPerAcreMin = toFiniteNumber(crop.yieldPerAcreMin);
+  const yieldPerAcreMax = toFiniteNumber(crop.yieldPerAcreMax);
+
+  const areaYieldMin =
+    toFiniteNumber(crop.areaYieldMin) ??
+    (yieldPerAcreMin !== null ? Number((yieldPerAcreMin * acres).toFixed(1)) : null);
+  const areaYieldMax =
+    toFiniteNumber(crop.areaYieldMax) ??
+    (yieldPerAcreMax !== null ? Number((yieldPerAcreMax * acres).toFixed(1)) : null);
+
+  const cbPerAcre = crop.costBreakdown?.perAcre;
+  const cbScaled = crop.costBreakdown?.scaledForArea;
+
+  const sowingMinPA = cbPerAcre?.sowing?.available
+    ? toFiniteNumber(cbPerAcre.sowing.min)
+    : toFiniteNumber(crop.sowingCostMin);
+  const sowingMaxPA = cbPerAcre?.sowing?.available
+    ? toFiniteNumber(cbPerAcre.sowing.max)
+    : toFiniteNumber(crop.sowingCostMax);
+  const sowingPerAcre = {
+    min: sowingMinPA,
+    max: sowingMaxPA,
+    available: sowingMinPA !== null && sowingMaxPA !== null,
+  };
+
+  const maintMinPA = cbPerAcre?.maintenance?.available
+    ? toFiniteNumber(cbPerAcre.maintenance.min)
+    : toFiniteNumber(crop.maintCostMin);
+  const maintMaxPA = cbPerAcre?.maintenance?.available
+    ? toFiniteNumber(cbPerAcre.maintenance.max)
+    : toFiniteNumber(crop.maintCostMax);
+  const maintPerAcre = {
+    min: maintMinPA,
+    max: maintMaxPA,
+    available: maintMinPA !== null && maintMaxPA !== null,
+  };
+
+  const totalMinPA = cbPerAcre?.total?.available
+    ? toFiniteNumber(cbPerAcre.total.min)
+    : toFiniteNumber(crop.totalCostMin);
+  const totalMaxPA = cbPerAcre?.total?.available
+    ? toFiniteNumber(cbPerAcre.total.max)
+    : toFiniteNumber(crop.totalCostMax);
+  const totalPerAcre = {
+    min: totalMinPA,
+    max: totalMaxPA,
+    available: totalMinPA !== null && totalMaxPA !== null,
+  };
+
+  const sowingArea = cbScaled?.sowing?.available
+    ? { min: toFiniteNumber(cbScaled.sowing.min), max: toFiniteNumber(cbScaled.sowing.max), available: true }
+    : sowingPerAcre.available
+      ? { min: Math.round(sowingMinPA * acres), max: Math.round(sowingMaxPA * acres), available: true }
+      : { min: null, max: null, available: false };
+
+  const maintArea = cbScaled?.maintenance?.available
+    ? { min: toFiniteNumber(cbScaled.maintenance.min), max: toFiniteNumber(cbScaled.maintenance.max), available: true }
+    : maintPerAcre.available
+      ? { min: Math.round(maintMinPA * acres), max: Math.round(maintMaxPA * acres), available: true }
+      : { min: null, max: null, available: false };
+
+  const areaCostMin =
+    toFiniteNumber(crop.areaCostMin) ??
+    (cbScaled?.total?.available ? toFiniteNumber(cbScaled.total.min) : null) ??
+    (totalMinPA !== null ? Math.round(totalMinPA * acres) : null);
+  const areaCostMax =
+    toFiniteNumber(crop.areaCostMax) ??
+    (cbScaled?.total?.available ? toFiniteNumber(cbScaled.total.max) : null) ??
+    (totalMaxPA !== null ? Math.round(totalMaxPA * acres) : null);
+
+  const apmcPrice = toFiniteNumber(crop.marketInfo?.avgModal);
+  const mspPrice = toFiniteNumber(crop.mspPrice);
+  const baselinePrice = toFiniteNumber(crop.mandiPriceAvg);
+
+  let referencePrice = null;
+  let priceSourceKind = 'unavailable';
+  if (apmcPrice !== null && apmcPrice > 0) {
+    referencePrice = apmcPrice;
+    priceSourceKind = 'apmc';
+  } else if (mspPrice !== null && mspPrice > 0) {
+    referencePrice = mspPrice;
+    priceSourceKind = 'msp';
+  } else if (baselinePrice !== null && baselinePrice > 0) {
+    referencePrice = baselinePrice;
+    priceSourceKind = 'baseline';
+  }
+
+  let areaRevenueMin = toFiniteNumber(crop.areaRevenueMin);
+  let areaRevenueMax = toFiniteNumber(crop.areaRevenueMax);
+  if (areaRevenueMin === null || areaRevenueMax === null) {
+    if (referencePrice !== null && areaYieldMin !== null && areaYieldMax !== null) {
+      areaRevenueMin = Math.round(areaYieldMin * referencePrice);
+      areaRevenueMax = Math.round(areaYieldMax * referencePrice);
+    } else if (toFiniteNumber(crop.revenueMin) !== null && toFiniteNumber(crop.revenueMax) !== null) {
+      areaRevenueMin = Math.round(Number(crop.revenueMin) * acres);
+      areaRevenueMax = Math.round(Number(crop.revenueMax) * acres);
+    }
+  }
+
+  let areaProfitMin = toFiniteNumber(crop.areaProfitMin);
+  let areaProfitMax = toFiniteNumber(crop.areaProfitMax);
+  if (areaProfitMin === null || areaProfitMax === null) {
+    if (areaRevenueMin !== null && areaRevenueMax !== null && areaCostMin !== null && areaCostMax !== null) {
+      areaProfitMin = Math.round(areaRevenueMin - areaCostMax);
+      areaProfitMax = Math.round(areaRevenueMax - areaCostMin);
+    } else if (toFiniteNumber(crop.profitMin) !== null && toFiniteNumber(crop.profitMax) !== null) {
+      areaProfitMin = Math.round(Number(crop.profitMin) * acres);
+      areaProfitMax = Math.round(Number(crop.profitMax) * acres);
+    }
+  }
+
+  const perAcreProfitMin = areaProfitMin !== null ? Math.round(areaProfitMin / acres) : null;
+  const perAcreProfitMax = areaProfitMax !== null ? Math.round(areaProfitMax / acres) : null;
+
+  let roiPercent = toFiniteNumber(crop.marketInfo?.roiPercent) ?? toFiniteNumber(crop.economic_potential?.roiPercent);
+  if (roiPercent === null && areaProfitMin !== null && areaProfitMax !== null && areaCostMin !== null && areaCostMax !== null) {
+    const midProfit = (areaProfitMin + areaProfitMax) / 2;
+    const midCost = (areaCostMin + areaCostMax) / 2;
+    if (midCost > 0) {
+      roiPercent = Number(((midProfit / midCost) * 100).toFixed(1));
+    }
+  }
+
+  let scenarios = crop.profitabilityScenarios;
+  if (!scenarios || !scenarios.available) {
+    if (referencePrice !== null && totalPerAcre.available && yieldPerAcreMin !== null && yieldPerAcreMax !== null) {
+      const midYieldPA = (yieldPerAcreMin + yieldPerAcreMax) / 2;
+      const midCostPA = (totalMinPA + totalMaxPA) / 2;
+      const buildScenario = (label, price, yPA, cPA) => {
+        const revPA = Math.round(yPA * price);
+        const netPA = Math.round(revPA - cPA);
+        const areaNet = Math.round(netPA * acres);
+        const areaCost = Math.round(cPA * acres);
+        const areaY = Number((yPA * acres).toFixed(1));
+        const roi = cPA > 0 ? Number(((netPA / cPA) * 100).toFixed(1)) : 0;
+        return {
+          label,
+          pricePerQuintal: Math.round(price),
+          yieldPerAcre: Number(yPA.toFixed(1)),
+          areaYield: areaY,
+          grossRevenuePerAcre: revPA,
+          areaGrossRevenue: Math.round(revPA * acres),
+          costPerAcre: Math.round(cPA),
+          areaCost,
+          netProfitPerAcre: netPA,
+          areaNetProfit: areaNet,
+          roiPercent: roi,
+        };
+      };
+      scenarios = {
+        available: true,
+        isIndicativeBaseline: true,
+        priceBasis: priceSourceKind === 'msp' ? 'govt_msp_reference' : 'estimated_baseline',
+        conservative: buildScenario('conservative', referencePrice, yieldPerAcreMin, totalMaxPA),
+        average: buildScenario('average', referencePrice, midYieldPA, midCostPA),
+        optimistic: buildScenario('optimistic', referencePrice, yieldPerAcreMax, totalMinPA),
+      };
+    } else {
+      scenarios = { available: false };
+    }
+  }
+
+  return {
+    acres,
+    areaYieldMin,
+    areaYieldMax,
+    sowingPerAcre,
+    maintPerAcre,
+    totalPerAcre,
+    sowingArea,
+    maintArea,
+    areaCostMin,
+    areaCostMax,
+    referencePrice,
+    priceSourceKind,
+    areaRevenueMin,
+    areaRevenueMax,
+    areaProfitMin,
+    areaProfitMax,
+    perAcreProfitMin,
+    perAcreProfitMax,
+    roiPercent,
+    scenarios,
+    itemizedNote: crop.costBreakdown?.perAcre?.itemizedNote || '',
+  };
+}
+

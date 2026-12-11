@@ -13,8 +13,6 @@ import {
   ChevronLeft,
   ChevronRight,
   BarChart2,
-  Sparkles,
-  CheckCircle2,
   IndianRupee,
   FlaskConical,
   Activity,
@@ -26,7 +24,6 @@ import {
   RefreshCw,
   AlertCircle,
   Clock,
-  HelpCircle,
 } from 'lucide-react';
 
 export default function Recommendations() {
@@ -116,8 +113,6 @@ export default function Recommendations() {
 
   const renderCropCard = (crop, index, variant = 'confirmed') => {
     const cropName = lang === 'mr' ? crop.name_mr : crop.name_en;
-    const reasonsList = (lang === 'mr' ? crop.reasons_mr : crop.reasons) || [];
-    const reason = (lang === 'mr' ? crop.matchReason_mr : crop.matchReason_en) || reasonsList[0] || '';
     const hasLabMatch = isSoilLabMode && crop.soilLabMatch;
     const confMeta = getConfidenceMeta(crop.confidence);
     const statusMeta = getStatusMeta(crop, t);
@@ -254,22 +249,6 @@ export default function Recommendations() {
             </div>
           )}
 
-          {/* Match reason snippet */}
-          {reason && (
-            <p style={{
-              fontSize: '0.72rem',
-              color: isUnsuitable ? '#B3261E' : isInsufficient ? '#455A64' : crop.isGISpecialty ? '#00695C' : '#2E7D32',
-              margin: '0.2rem 0 0 0',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.25rem'
-            }}>
-              {isUnsuitable ? <AlertTriangle size={12} /> : isInsufficient ? <HelpCircle size={12} /> : crop.isGISpecialty ? <Sparkles size={12} /> : <CheckCircle2 size={12} />}
-              <span>{reason}</span>
-            </p>
-          )}
-
           {/* Critical Constraints warning if present */}
           {Array.isArray(crop.critical_constraints) && crop.critical_constraints.length > 0 && (
             <div style={{ marginTop: '0.25rem', padding: '0.25rem 0.45rem', background: '#FFEBEE', borderRadius: '6px', border: '1px solid #FFCDD2' }}>
@@ -308,14 +287,20 @@ export default function Recommendations() {
                 fontWeight: 700,
                 padding: '0.08rem 0.35rem',
                 borderRadius: '6px',
-                color: crop.marketInfo?.isStale ? '#E65100' : '#4A148C',
-                background: crop.marketInfo?.isStale ? '#FFF3E0' : '#F3E5F5'
+                color: crop.economic_potential?.isIndicativeEstimate
+                  ? '#5D4037'
+                  : crop.marketInfo?.isStale ? '#E65100' : '#4A148C',
+                background: crop.economic_potential?.isIndicativeEstimate
+                  ? '#EFEBE9'
+                  : crop.marketInfo?.isStale ? '#FFF3E0' : '#F3E5F5'
               }}>
                 {lang === 'mr' ? 'आर्थिक' : 'Econ'}: {formatScoreValue(crop.economic_score)}
                 {formatEconomicPotentialTier(crop.economic_potential, lang, t)
                   ? ` • ${formatEconomicPotentialTier(crop.economic_potential, lang, t)}`
                   : ''}
-                {crop.marketInfo?.isStale ? ` (${lang === 'mr' ? 'जुना' : 'Stale'})` : ''}
+                {crop.economic_potential?.isIndicativeEstimate
+                  ? ` (${lang === 'mr' ? 'अंदाज' : 'Est.'})`
+                  : crop.marketInfo?.isStale ? ` (${lang === 'mr' ? 'जुना' : 'Stale'})` : ''}
               </span>
             ) : marketUnavailable ? (
               <span style={{ fontSize: '0.64rem', color: '#607D8B', background: '#ECEFF1', padding: '0.08rem 0.35rem', borderRadius: '6px' }}>

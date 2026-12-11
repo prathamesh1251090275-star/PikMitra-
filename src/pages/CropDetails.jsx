@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useFarm } from '../context/FarmContext';
 import {
+  deriveCropEconomics,
   extractSoilProvenance,
   formatCriticalConstraint,
   formatMissingFactor,
@@ -23,8 +24,6 @@ import {
   AlertCircle,
   FlaskConical,
   Activity,
-  Store,
-  Search,
   RefreshCw,
 } from 'lucide-react';
 
@@ -39,58 +38,43 @@ export default function CropDetails() {
     landArea,
     landUnit,
     normalizedAcres,
-    district,
     districtName,
-    districtMandi,
-    fetchMarketHistory,
     bookmarks,
     toggleBookmark,
     speakText,
     stopAudio,
     isPlayingAudio,
-    soilLabData,
     recommendationError,
     recommendationState,
     isOfflineDemoActive,
     refreshRecommendations,
     backendMeta,
+    soilLabData,
   } = useFarm();
 
-  const [activeTab, setActiveTab] = useState('general'); // 'general' | 'technical' | 'market'
-  const [lookupDate, setLookupDate] = useState('');
-  const [dateLookupResult, setDateLookupResult] = useState(null);
-  const [dateLookupLoading, setDateLookupLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState('general'); // 'general' | 'technical' | 'economics'
 
   const crop = crops.find(c => c.id === name) || catalogCrops.find(c => c.id === name) || catalogCrops[0];
   const isInsufficient = crop.recommendation_status === 'insufficient_data';
   const isUnsuitable = crop.recommendation_status === 'unsuitable' || Boolean(crop.notSuitable);
   const statusMeta = getStatusMeta(crop, t);
   const soilProv = extractSoilProvenance(crop, backendMeta, t);
-  const mandi = crop.marketInfo?.avgModal !== null && crop.marketInfo?.avgModal !== undefined
-    ? crop.marketInfo
-    : districtMandi[crop.id];
+  const econ = deriveCropEconomics(crop, normalizedAcres);
   const cropName = lang === 'mr' ? crop.name_mr : crop.name_en;
   const isBookmarked = bookmarks.includes(crop.id);
 
-  const handleDateLookup = async (selectedDate) => {
-    setLookupDate(selectedDate);
-    if (!selectedDate) {
-      setDateLookupResult(null);
-      return;
+  const fmtCurrencyRange = (minVal, maxVal) => {
+    if (minVal === null || minVal === undefined || maxVal === null || maxVal === undefined) {
+      return t('unavailableLabel');
     }
-    setDateLookupLoading(true);
-    try {
-      const res = await fetchMarketHistory({
-        targetDistrict: district,
-        cropId: crop.id,
-        date: selectedDate,
-      });
-      setDateLookupResult(res);
-    } catch (err) {
-      setDateLookupResult({ dateStatus: 'error', message: err.message, records: [] });
-    } finally {
-      setDateLookupLoading(false);
-    }
+    return `₹ ${Number(minVal).toLocaleString()} - ${Number(maxVal).toLocaleString()}`;
+  };
+
+  const getPriceBasisLabel = () => {
+    if (econ.priceSourceKind === 'apmc') return crop.marketInfo?.sourceLabel_mr && lang === 'mr' ? crop.marketInfo.sourceLabel_mr : (crop.marketInfo?.sourceLabel_en || t('provenanceCachedDb'));
+    if (econ.priceSourceKind === 'msp') return t('provenanceMsp');
+    if (econ.priceSourceKind === 'baseline') return t('indicativeBaselineLabel');
+    return t('unavailableLabel');
   };
 
   const getUnitName = () => {
@@ -240,14 +224,14 @@ export default function CropDetails() {
           </button>
           <button
             type="button"
-            className={`tab-item ${activeTab === 'market' ? 'active' : ''}`}
-            onClick={() => setActiveTab('market')}
+            className={`tab-item ${activeTab === 'economics' ? 'active' : ''}`}
+            onClick={() => setActiveTab('economics')}
           >
-            {t('tabMarket')}
+            {t('tabCostProfit')}
           </button>
         </div>
 
-        {/* TAB 1: General & Economics (Screen 4 View) */}
+        {/* TAB 1: General & Economics Summary */}
         {activeTab === 'general' && (
           <div className="tab-content-area">
             {/* Acre Estimates Section */}
@@ -294,7 +278,9 @@ export default function CropDetails() {
                     <span>{lang === 'mr' ? `एकूण उत्पादन (${landArea} ${getUnitName()})` : `Total Yield (${landArea} ${getUnitName()})`}</span>
                   </div>
                   <strong className="kv-value">
-                    {crop.areaYieldMin} - {crop.areaYieldMax} {t('quintals')}
+                    {econ.areaYieldMin !== null && econ.areaYieldMax !== null
+                      ? `${econ.areaYieldMin} - ${econ.areaYieldMax} ${t('quintals')}`
+                      : t('unavailableLabel')}
                   </strong>
                 </div>
               </div>
@@ -318,7 +304,9 @@ export default function CropDetails() {
                 <div style={{ padding: '0.6rem', borderRadius: '8px', background: '#F3E5F5', border: '1px solid #CE93D8' }}>
                   <div style={{ fontSize: '0.7rem', color: '#4A148C', fontWeight: 700 }}>{t('economicPotentialLabel')}</div>
                   <div style={{ fontSize: '1.15rem', fontWeight: 800, color: '#4A148C', marginTop: '0.2rem' }}>
-                    {crop.economic_score !== null && crop.economic_score !== undefined ? `${formatScoreValue(crop.economic_score)}` : t('unavailableLabel')}
+                    {crop.economic_score !== null && crop.economic_score !== undefined
+                      ? `${formatScoreValue(crop.economic_score)}${crop.economic_potential?.isIndicativeEstimate ? ` (${lang === 'mr' ? 'अंदाज' : 'Est.'})` : ''}`
+                      : t('unavailableLabel')}
                   </div>
                 </div>
               </div>
@@ -369,8 +357,8 @@ export default function CropDetails() {
                 <div className="kv-row">
                   <span>{t('sowingCost')}</span>
                   <span className="kv-cost">
-                    {crop.costBreakdown?.scaledForArea?.sowing?.available
-                      ? `₹ ${crop.costBreakdown.scaledForArea.sowing.min.toLocaleString()} - ${crop.costBreakdown.scaledForArea.sowing.max.toLocaleString()}`
+                    {econ.sowingArea.available
+                      ? fmtCurrencyRange(econ.sowingArea.min, econ.sowingArea.max)
                       : t('notRecordedLabel')}
                   </span>
                 </div>
@@ -378,8 +366,8 @@ export default function CropDetails() {
                 <div className="kv-row">
                   <span>{t('maintenanceCost')}</span>
                   <span className="kv-cost">
-                    {crop.costBreakdown?.scaledForArea?.maintenance?.available
-                      ? `₹ ${crop.costBreakdown.scaledForArea.maintenance.min.toLocaleString()} - ${crop.costBreakdown.scaledForArea.maintenance.max.toLocaleString()}`
+                    {econ.maintArea.available
+                      ? fmtCurrencyRange(econ.maintArea.min, econ.maintArea.max)
                       : t('notRecordedLabel')}
                   </span>
                 </div>
@@ -387,33 +375,73 @@ export default function CropDetails() {
                 <div className="kv-row divider-row">
                   <strong>{t('totalCost')}</strong>
                   <strong className="kv-cost-total">
-                    ₹ {crop.areaCostMin?.toLocaleString()} - {crop.areaCostMax?.toLocaleString()}
+                    {fmtCurrencyRange(econ.areaCostMin, econ.areaCostMax)}
                   </strong>
                 </div>
 
                 <div className="kv-row">
                   <span>{t('approxRevenue')}</span>
                   <span className="kv-revenue">
-                    ₹ {crop.areaRevenueMin?.toLocaleString()} - {crop.areaRevenueMax?.toLocaleString()}
+                    {fmtCurrencyRange(econ.areaRevenueMin, econ.areaRevenueMax)}
                   </span>
+                </div>
+
+                {crop.mspPrice !== null && crop.mspPrice !== undefined && (
+                  <div className="kv-row">
+                    <span>{t('mspGovt')} ({t('provenanceMsp')})</span>
+                    <strong>
+                      ₹ {crop.mspPrice.toLocaleString()} / {t('quintals')}
+                    </strong>
+                  </div>
+                )}
+
+                <div className="kv-row">
+                  <span>{t('peakArrivals')}</span>
+                  <strong>
+                    {lang === 'mr' ? crop.peakArrival_mr : crop.peakArrival_en}
+                  </strong>
                 </div>
               </div>
 
               <p style={{ marginTop: '0.5rem', fontSize: '0.68rem', color: '#546E7A', lineHeight: 1.35 }}>
-                {t('measuredVsEstimatedNote')}. {crop.costBreakdown?.perAcre?.itemizedNote}
+                {t('measuredVsEstimatedNote')}. {econ.itemizedNote}
               </p>
 
               {/* Profit Highlight Box */}
               <div className="profit-highlight-card" style={{ marginTop: '0.8rem' }}>
                 <span className="profit-label">{lang === 'mr' ? `अंदाजे निव्वळ नफा (${landArea} ${getUnitName()})` : `Estimated Net Profit (${landArea} ${getUnitName()})`}</span>
                 <span className="profit-amount">
-                  ₹ {crop.areaProfitMin?.toLocaleString()} - {crop.areaProfitMax?.toLocaleString()}
+                  {fmtCurrencyRange(econ.areaProfitMin, econ.areaProfitMax)}
                 </span>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('economics')}
+                style={{
+                  marginTop: '0.75rem',
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '0.4rem',
+                  padding: '0.6rem 0.75rem',
+                  borderRadius: '10px',
+                  border: '1px solid #A5D6A7',
+                  background: '#E8F5E9',
+                  color: '#1B5E20',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  cursor: 'pointer',
+                }}
+              >
+                <IndianRupee size={16} />
+                <span>{t('viewFullCostProfitBtn')}</span>
+              </button>
             </div>
 
             {/* 3 Profitability Scenarios */}
-            {crop.profitabilityScenarios?.available && (
+            {econ.scenarios?.available && (
               <div className="info-box-card" style={{ marginTop: '1rem' }}>
                 <h4 className="info-box-title">{t('profitScenariosTitle')}</h4>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '0.5rem' }}>
@@ -422,7 +450,7 @@ export default function CropDetails() {
                     { key: 'average', title: t('scenarioAverage'), bg: '#E8F5E9', border: '#A5D6A7', color: '#1B5E20' },
                     { key: 'optimistic', title: t('scenarioOptimistic'), bg: '#E3F2FD', border: '#90CAF9', color: '#1565C0' },
                   ].map((item) => {
-                    const sc = crop.profitabilityScenarios[item.key];
+                    const sc = econ.scenarios[item.key];
                     if (!sc) return null;
                     return (
                       <div key={item.key} style={{ background: item.bg, border: `1px solid ${item.border}`, borderRadius: '8px', padding: '0.6rem 0.75rem' }}>
@@ -568,230 +596,171 @@ export default function CropDetails() {
           </div>
         )}
 
-        {/* TAB 3: Mandi Market Rates */}
-        {activeTab === 'market' && (
+        {/* TAB 3: Combined Estimated Cost, Revenue & Profit */}
+        {activeTab === 'economics' && (
           <div className="tab-content-area">
+            {/* 1. Overall Cost, Revenue & Profit Highlight Card */}
             <div className="info-box-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', marginBottom: '0.6rem', flexWrap: 'wrap' }}>
-                <h4 className="info-box-title" style={{ margin: 0 }}>
-                  {cropName} - {t('tabMarket')}
-                </h4>
-                {mandi && (
-                  <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
-                    <span style={{
-                      fontSize: '0.66rem',
-                      fontWeight: 700,
-                      padding: '0.15rem 0.45rem',
-                      borderRadius: '6px',
-                      background: mandi.isSeeded || mandi.originType === 'seeded'
-                        ? '#FFF3E0'
-                        : mandi.provenanceType === 'live_api'
-                          ? '#E8F5E9'
-                          : '#ECEFF1',
-                      color: mandi.isSeeded || mandi.originType === 'seeded'
-                        ? '#BF360C'
-                        : mandi.provenanceType === 'live_api'
-                          ? '#1B5E20'
-                          : '#37474F',
-                      border: mandi.isSeeded || mandi.originType === 'seeded' ? '1px solid #FFCC80' : 'none',
-                    }}>
-                      {mandi.isSeeded || mandi.originType === 'seeded'
-                        ? t('provenanceSeeded')
-                        : mandi.provenanceType === 'live_api'
-                          ? t('provenanceLiveApi')
-                          : mandi.provenanceType === 'cached_api'
-                            ? t('provenanceCachedApi')
-                            : t('provenanceCachedDb')}
-                    </span>
-                    {mandi.freshnessStatus && mandi.freshnessStatus !== 'unavailable' && (
-                      <span style={{
-                        fontSize: '0.66rem',
-                        fontWeight: 700,
-                        padding: '0.15rem 0.45rem',
-                        borderRadius: '6px',
-                        background: mandi.freshnessStatus === 'fresh' ? '#E8F5E9' : mandi.freshnessStatus === 'aging' ? '#FFF8E1' : '#FFEBEE',
-                        color: mandi.freshnessStatus === 'fresh' ? '#1B5E20' : mandi.freshnessStatus === 'aging' ? '#E65100' : '#C62828',
-                      }}>
-                        {mandi.freshnessStatus === 'fresh'
-                          ? t('freshnessFresh')
-                          : mandi.freshnessStatus === 'aging'
-                            ? t('freshnessAging')
-                            : t('freshnessStale')}
-                        {mandi.priceAgeDays !== null && mandi.priceAgeDays !== undefined
-                          ? ` • ${t('priceAgeDaysLabel', { days: mandi.priceAgeDays })}`
-                          : ''}
-                      </span>
-                    )}
-                  </div>
+              <h4 className="info-box-title">{t('profitabilitySummaryTitle')}</h4>
+
+              <div className="profit-highlight-card">
+                <span className="profit-label">
+                  {lang === 'mr' ? `एकूण अंदाजे निव्वळ नफा (${landArea} ${getUnitName()})` : `Overall Estimated Net Profit (${landArea} ${getUnitName()})`}
+                </span>
+                <span className="profit-amount">
+                  {fmtCurrencyRange(econ.areaProfitMin, econ.areaProfitMax)}
+                </span>
+                {econ.roiPercent !== null && (
+                  <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#1B5E20', marginTop: '0.25rem' }}>
+                    {t('expectedRoiLabel')}: {econ.roiPercent}%
+                  </span>
                 )}
               </div>
 
-              <div className="key-value-list">
-                {mandi && mandi.avgModal !== null && mandi.avgModal !== undefined ? (
-                  <>
-                    <div className="kv-row">
-                      <span>{t('apmcSectionTitle')} ({districtName})</span>
-                      <strong className="kv-val-green">
-                        ₹ {Math.round(mandi.avgModal).toLocaleString()} / {t('quintals')}
-                      </strong>
-                    </div>
-
-                    <div className="kv-row">
-                      <span>{t('priceRange')}</span>
-                      <strong>
-                        ₹ {Math.round(mandi.minModal)?.toLocaleString()} - {Math.round(mandi.maxModal)?.toLocaleString()}
-                      </strong>
-                    </div>
-
-                    <div className="kv-row">
-                      <span>{t('observationDateLabel')}</span>
-                      <strong>{mandi.observationDate || mandi.latestDate || t('unavailableLabel')}</strong>
-                    </div>
-
-                    {mandi.retrievedAt && (
-                      <div className="kv-row">
-                        <span>{t('retrievedAtLabel')}</span>
-                        <span style={{ fontSize: '0.75rem', color: '#546E7A' }}>{mandi.retrievedAt}</span>
-                      </div>
-                    )}
-
-                    <div className="kv-row">
-                      <span>{t('dataSourceLabel')}</span>
-                      <span style={{ fontSize: '0.78rem', fontWeight: 600 }}>{mandi.dataSource || 'Agmarknet APMC'}</span>
-                    </div>
-
-                    <div className="kv-row">
-                      <span>{t('aggregationLabel')}</span>
-                      <span style={{ fontSize: '0.75rem', color: '#37474F' }}>
-                        {mandi.aggregationMethod === 'arrival_weighted'
-                          ? `${t('aggregationWeighted')} (${mandi.arrivalQuantityTotal})`
-                          : t('aggregationUnweighted')}
-                      </span>
-                    </div>
-
-                    <div className="kv-row">
-                      <span>{t('trend90dLabel')}</span>
-                      <strong style={{ color: mandi.priceTrendPct === null || mandi.priceTrendPct === undefined ? '#607D8B' : mandi.priceTrendPct >= 0 ? '#1B5E20' : '#C62828' }}>
-                        {mandi.priceTrendPct !== null && mandi.priceTrendPct !== undefined
-                          ? `${mandi.priceTrendPct >= 0 ? '+' : ''}${mandi.priceTrendPct}%`
-                          : t('trendUnavailable')}
-                      </strong>
-                    </div>
-                    {(mandi.priceTrendPct === null || mandi.priceTrendPct === undefined) && (
-                      <p style={{ margin: '0.2rem 0 0.4rem 0', fontSize: '0.7rem', color: '#607D8B', lineHeight: 1.35 }}>
-                        {t('trendRequirementHint')}
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <div className="kv-row">
-                    <span>{t('apmcSectionTitle')} ({districtName})</span>
-                    <strong style={{ color: '#607D8B' }}>
-                      {t('unavailableLabel')}
-                    </strong>
-                  </div>
-                )}
-
-                {crop.mspPrice !== null && crop.mspPrice !== undefined && (
-                  <div className="kv-row">
-                    <span>{t('mspGovt')} ({t('provenanceMsp')})</span>
-                    <strong>
-                      ₹ {crop.mspPrice.toLocaleString()} / {t('quintals')}
-                      {mandi?.priceVsMspPct !== null && mandi?.priceVsMspPct !== undefined
-                        ? ` (${mandi.priceVsMspPct >= 0 ? '+' : ''}${mandi.priceVsMspPct}%)`
-                        : ''}
-                    </strong>
-                  </div>
-                )}
-
+              <div className="key-value-list" style={{ marginTop: '0.85rem' }}>
                 <div className="kv-row">
-                  <span>{t('peakArrivals')}</span>
+                  <span>{t('totalCost')} ({t('selectedLandLabel')})</span>
+                  <strong className="kv-cost-total">{fmtCurrencyRange(econ.areaCostMin, econ.areaCostMax)}</strong>
+                </div>
+                <div className="kv-row">
+                  <span>{t('approxRevenue')}</span>
+                  <strong className="kv-revenue">{fmtCurrencyRange(econ.areaRevenueMin, econ.areaRevenueMax)}</strong>
+                </div>
+                <div className="kv-row">
+                  <span>{lang === 'mr' ? 'अंदाजे नफा (प्रति एकर)' : 'Estimated Net Profit (Per Acre)'}</span>
+                  <strong>{fmtCurrencyRange(econ.perAcreProfitMin, econ.perAcreProfitMax)}</strong>
+                </div>
+                <div className="kv-row">
+                  <span>{t('priceUsedLabel')}</span>
                   <strong>
-                    {lang === 'mr' ? crop.peakArrival_mr : crop.peakArrival_en}
+                    {econ.referencePrice !== null
+                      ? `₹ ${Math.round(econ.referencePrice).toLocaleString()} / ${t('quintals')}`
+                      : t('unavailableLabel')}
                   </strong>
                 </div>
               </div>
-
-              {mandi && mandi.markets && mandi.markets.length > 0 && (
-                <div className="mandi-market-list" style={{ marginTop: '0.75rem' }}>
-                  <strong className="mandi-list-title">{t('topMandis')}</strong>
-                  {mandi.markets.map((m) => (
-                    <div key={`${m.market}-${m.observationDate || ''}`} className="mandi-market-row">
-                      <span>{m.market}</span>
-                      <strong>₹ {Math.round(m.modal).toLocaleString()} / {t('quintals')}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Historical Exact-Date Lookup Card */}
-            <div className="info-box-card" style={{ marginTop: '1rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-                <h4 className="info-box-title" style={{ margin: 0 }}>{t('checkDateLabel')}</h4>
-                <button
-                  type="button"
-                  onClick={() => navigate(`/market?crop=${crop.id}`)}
-                  style={{ fontSize: '0.72rem', fontWeight: 700, color: '#1B5E20', background: '#E8F5E9', border: '1px solid #A5D6A7', borderRadius: '6px', padding: '0.2rem 0.5rem', cursor: 'pointer' }}
-                >
-                  {t('marketExplorerTitle')} →
-                </button>
-              </div>
-              <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-                <input
-                  type="date"
-                  value={lookupDate}
-                  onChange={(e) => handleDateLookup(e.target.value)}
-                  style={{ flex: 1, padding: '0.45rem 0.6rem', borderRadius: '8px', border: '1px solid #CFD8DC', fontSize: '0.82rem' }}
-                />
-                {lookupDate && (
-                  <button
-                    type="button"
-                    onClick={() => handleDateLookup('')}
-                    style={{ padding: '0.45rem 0.65rem', borderRadius: '8px', border: '1px solid #CFD8DC', background: '#FFF', fontSize: '0.75rem', cursor: 'pointer' }}
-                  >
-                    {t('clearDateFilter')}
-                  </button>
-                )}
-              </div>
-
-              {dateLookupLoading && (
-                <p style={{ marginTop: '0.5rem', fontSize: '0.75rem', color: '#1B5E20' }}>{t('loadingRecs')}</p>
-              )}
-
-              {!dateLookupLoading && dateLookupResult && dateLookupResult.dateStatus === 'unavailable_for_date' && (
-                <div style={{ marginTop: '0.6rem', padding: '0.55rem 0.7rem', background: '#FFF3E0', border: '1px solid #FFE082', borderRadius: '8px', fontSize: '0.76rem', color: '#E65100', fontWeight: 600 }}>
-                  {dateLookupResult.message || t('noPriceForDateMsg')}
-                </div>
-              )}
-
-              {!dateLookupLoading && dateLookupResult && dateLookupResult.records?.length > 0 && (
-                <div style={{ marginTop: '0.6rem', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
-                  {dateLookupResult.records.map((rec, i) => (
-                    <div key={i} className="mandi-market-row" style={{ fontSize: '0.76rem', flexDirection: 'column', alignItems: 'flex-start', gap: '0.2rem', paddingBottom: '0.35rem', borderBottom: '1px solid #ECEFF1' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
-                        <span><strong>{rec.market}</strong> ({rec.observationDate})</span>
-                        <strong>₹ {Math.round(rec.modalPrice).toLocaleString()}</strong>
-                      </div>
-                      <div style={{ fontSize: '0.66rem', color: '#607D8B' }}>
-                        {rec.isSeeded || rec.originType === 'seeded' ? t('provenanceSeeded') : rec.provenanceType === 'live_api' ? t('provenanceLiveApi') : t('provenanceCachedDb')}
-                        {rec.minPrice !== null && rec.minPrice !== undefined && rec.maxPrice !== null && rec.maxPrice !== undefined
-                          ? ` • ${t('minPriceLabel')} ₹${Math.round(rec.minPrice).toLocaleString()} – ${t('maxPriceLabel')} ₹${Math.round(rec.maxPrice).toLocaleString()}`
-                          : ''}
-                        {rec.retrievedAt ? ` • ${t('retrievedAtLabel')}: ${String(rec.retrievedAt).slice(0, 10)}` : ''}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="guidance-banner" style={{ marginTop: '1rem' }}>
-              <AlertCircle size={22} color="#1565C0" />
-              <p className="guidance-text">
-                {t('marketNote')}
+              <p style={{ marginTop: '0.45rem', fontSize: '0.7rem', color: '#546E7A' }}>
+                {getPriceBasisLabel()}
               </p>
             </div>
+
+            {/* 2. Detailed Cost Breakdown (Selected Land + Per Acre) */}
+            <div className="info-box-card" style={{ marginTop: '1rem' }}>
+              <h4 className="info-box-title">
+                {lang === 'mr' ? `तपशीलवार खर्च अंदाज (${landArea} ${getUnitName()} विरुद्ध प्रति एकर)` : `Detailed Cost Breakdown (${landArea} ${getUnitName()} vs Per Acre)`}
+              </h4>
+
+              <div className="key-value-list">
+                <div className="kv-row">
+                  <span>{t('sowingCost')} ({landArea} {getUnitName()})</span>
+                  <span className="kv-cost">{fmtCurrencyRange(econ.sowingArea.min, econ.sowingArea.max)}</span>
+                </div>
+                <div className="kv-row">
+                  <span>{t('sowingCost')} ({t('perAcreLabel')})</span>
+                  <span>{fmtCurrencyRange(econ.sowingPerAcre.min, econ.sowingPerAcre.max)}</span>
+                </div>
+                <div className="kv-row">
+                  <span>{t('maintenanceCost')} ({landArea} {getUnitName()})</span>
+                  <span className="kv-cost">{fmtCurrencyRange(econ.maintArea.min, econ.maintArea.max)}</span>
+                </div>
+                <div className="kv-row">
+                  <span>{t('maintenanceCost')} ({t('perAcreLabel')})</span>
+                  <span>{fmtCurrencyRange(econ.maintPerAcre.min, econ.maintPerAcre.max)}</span>
+                </div>
+                <div className="kv-row divider-row">
+                  <strong>{t('totalCost')} ({landArea} {getUnitName()})</strong>
+                  <strong className="kv-cost-total">{fmtCurrencyRange(econ.areaCostMin, econ.areaCostMax)}</strong>
+                </div>
+                <div className="kv-row">
+                  <strong>{t('totalCost')} ({t('perAcreLabel')})</strong>
+                  <strong>{fmtCurrencyRange(econ.totalPerAcre.min, econ.totalPerAcre.max)}</strong>
+                </div>
+              </div>
+
+              {econ.itemizedNote && (
+                <p style={{ marginTop: '0.5rem', fontSize: '0.68rem', color: '#546E7A', lineHeight: 1.35 }}>
+                  {econ.itemizedNote}
+                </p>
+              )}
+            </div>
+
+            {/* 3. Yield, MSP & Peak Arrival */}
+            <div className="info-box-card" style={{ marginTop: '1rem' }}>
+              <h4 className="info-box-title">
+                {lang === 'mr' ? 'उत्पादन, हमीभाव (MSP) व आवक काळ' : 'Yield, Govt MSP & Market Arrival'}
+              </h4>
+              <div className="key-value-list">
+                <div className="kv-row">
+                  <span>{t('approxYield')} ({t('perAcreLabel')})</span>
+                  <strong>{crop.yieldPerAcreMin} - {crop.yieldPerAcreMax} {lang === 'mr' ? crop.yieldUnit_mr : crop.yieldUnit_en}</strong>
+                </div>
+                <div className="kv-row">
+                  <span>{lang === 'mr' ? `एकूण उत्पादन (${landArea} ${getUnitName()})` : `Total Yield (${landArea} ${getUnitName()})`}</span>
+                  <strong>
+                    {econ.areaYieldMin !== null && econ.areaYieldMax !== null
+                      ? `${econ.areaYieldMin} - ${econ.areaYieldMax} ${t('quintals')}`
+                      : t('unavailableLabel')}
+                  </strong>
+                </div>
+                {crop.mspPrice !== null && crop.mspPrice !== undefined && (
+                  <div className="kv-row">
+                    <span>{t('mspGovt')}</span>
+                    <strong>₹ {crop.mspPrice.toLocaleString()} / {t('quintals')}</strong>
+                  </div>
+                )}
+                <div className="kv-row">
+                  <span>{t('peakArrivals')}</span>
+                  <strong>{lang === 'mr' ? crop.peakArrival_mr : crop.peakArrival_en}</strong>
+                </div>
+              </div>
+            </div>
+
+            {/* 4. 3 Profitability Scenarios */}
+            {econ.scenarios?.available && (
+              <div className="info-box-card" style={{ marginTop: '1rem' }}>
+                <h4 className="info-box-title">{t('profitScenariosTitle')}</h4>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '0.5rem' }}>
+                  {[
+                    { key: 'conservative', title: t('scenarioConservative'), bg: '#FFF8E1', border: '#FFE082', color: '#E65100' },
+                    { key: 'average', title: t('scenarioAverage'), bg: '#E8F5E9', border: '#A5D6A7', color: '#1B5E20' },
+                    { key: 'optimistic', title: t('scenarioOptimistic'), bg: '#E3F2FD', border: '#90CAF9', color: '#1565C0' },
+                  ].map((item) => {
+                    const sc = econ.scenarios[item.key];
+                    if (!sc) return null;
+                    return (
+                      <div key={item.key} style={{ background: item.bg, border: `1px solid ${item.border}`, borderRadius: '8px', padding: '0.65rem 0.75rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.25rem' }}>
+                          <strong style={{ fontSize: '0.82rem', color: item.color }}>{item.title}</strong>
+                          <span style={{ fontSize: '0.74rem', fontWeight: 700, color: item.color }}>
+                            {t('scenarioRoiLabel')}: {sc.roiPercent}%
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', color: '#37474F', flexWrap: 'wrap', gap: '0.25rem' }}>
+                          <span>{t('scenarioPriceLabel')}: ₹{sc.pricePerQuintal?.toLocaleString()}</span>
+                          <span>{lang === 'mr' ? 'खर्च' : 'Cost'}: ₹{sc.areaCost?.toLocaleString()}</span>
+                          <span>{t('scenarioProfitLabel')}: <strong>₹{sc.areaNetProfit?.toLocaleString()}</strong></span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 5. Stored APMC Markets (if already returned by recommendation engine) */}
+            {Array.isArray(crop.marketInfo?.markets) && crop.marketInfo.markets.length > 0 && (
+              <div className="info-box-card" style={{ marginTop: '1rem' }}>
+                <h4 className="info-box-title">{t('topMandis')} ({districtName})</h4>
+                <div className="mandi-market-list">
+                  {crop.marketInfo.markets.map((m, idx) => (
+                    <div key={idx} className="mandi-market-row">
+                      <span>{m.market}</span>
+                      <strong>₹ {Number(m.modal).toLocaleString()} / {t('quintals')}</strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -818,10 +787,24 @@ export default function CropDetails() {
           <button
             type="button"
             className="btn-details-primary"
-            onClick={() => setActiveTab(activeTab === 'technical' ? 'general' : 'technical')}
+            onClick={() =>
+              setActiveTab(
+                activeTab === 'general'
+                  ? 'technical'
+                  : activeTab === 'technical'
+                    ? 'economics'
+                    : 'general'
+              )
+            }
           >
             <FileText size={18} color="#FFF" />
-            <span>{activeTab === 'technical' ? t('tabGeneral') : t('detailedInfo')}</span>
+            <span>
+              {activeTab === 'general'
+                ? t('tabTechnical')
+                : activeTab === 'technical'
+                  ? t('tabCostProfit')
+                  : t('tabGeneral')}
+            </span>
           </button>
         </div>
       </main>

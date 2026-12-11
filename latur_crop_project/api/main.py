@@ -19,6 +19,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from ..config import DB_PATH
 from ..db import check_db_health, get_connection
 from ..init_db import ensure_database_initialized
+from ..recommendation_engine.agri_api import (
+    AgriDataSyncService,
+    load_stored_climate_for_region,
+    start_background_sync_scheduler,
+)
 from ..recommendation_engine.hybrid_engine import (
     HybridRecommendationEngine,
     LocationValidationError,
@@ -129,6 +134,10 @@ class RecommendationHTTPServer(ThreadingHTTPServer):
         self.db_path = db_path
         self.engine = HybridRecommendationEngine(db_path=db_path)
         self.mandi_service = mandi_service or MandiPriceService(db_path=db_path)
+        self.agri_sync = AgriDataSyncService(
+            db_path=db_path,
+            mandi_transport=getattr(self.mandi_service, "transport", None),
+        )
         env_secret = _env_str("SESSION_SECRET").encode("utf-8")
         self.token_secret = env_secret if env_secret else secrets.token_bytes(32)
         self.allowed_origins = allowed_origins if allowed_origins is not None else _build_allowed_origins()
@@ -374,6 +383,127 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             self._send_json(HTTPStatus.OK, {"regions": regions})
+            return
+
+        if path == "/api/crops":
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                rows = conn.execute("SELECT * FROM crops ORDER BY crop_id ASC").fetchall()
+                crops_out = []
+                for r in rows:
+                    crops_out.append({
+                        "id": r["crop_id"],
+                        "cropId": r["crop_id"],
+                        "name_en": r["name_en"],
+                        "name_mr": r["name_mr"],
+                        "category": r["category"],
+                        "icon": r["icon"],
+                        "image": r["image"],
+                        "seasonType": r["season"],
+                        "waterNeed": r["water_need"],
+                        "sowingMonths": json.loads(r["sowing_months_json"] or "[6, 7]"),
+                        "durationDays": r["duration_days"],
+                        "yieldPerAcreMin": r["yield_per_acre_min"],
+                        "yieldPerAcreMax": r["yield_per_acre_max"],
+                        "yieldUnit_en": r["yield_unit_en"],
+                        "yieldUnit_mr": r["yield_unit_mr"],
+                        "sowingCostMin": r["sowing_cost_min"],
+                        "sowingCostMax": r["sowing_cost_max"],
+                        "maintCostMin": r["maint_cost_min"],
+                        "maintCostMax": r["maint_cost_max"],
+                        "totalCostMin": r["total_cost_min"],
+                        "totalCostMax": r["total_cost_max"],
+                        "mspPrice": r["msp_price"],
+                        "mandiPriceAvg": r["mandi_price_avg"],
+                        "sowingPeriod_en": r["sowing_period_en"],
+                        "sowingPeriod_mr": r["sowing_period_mr"],
+                        "harvestPeriod_en": r["harvest_period_en"],
+                        "harvestPeriod_mr": r["harvest_period_mr"],
+                        "peakArrival_en": r["peak_arrival_en"],
+                        "peakArrival_mr": r["peak_arrival_mr"],
+                        "agronomy": json.loads(r["agronomy_json"] or "{}"),
+                        "advice_en": r["advice_en"],
+                        "advice_mr": r["advice_mr"],
+                        "audioText_mr": r["audio_text_mr"],
+                    })
+            finally:
+                conn.close()
+            self._send_json(HTTPStatus.OK, {"crops": crops_out, "count": len(crops_out)})
+            return
+
+        if path == "/api/weather":
+            qs = parse_qs(parsed.query)
+            raw_district = (qs.get("district") or [None])[0]
+            if not raw_district or not str(raw_district).strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "district query parameter is required", "code": "VALIDATION_ERROR"})
+                return
+            tehsil_param = (qs.get("tehsil") or [""])[0] or ""
+            conn = get_connection(self.server.db_path, require_existing=True)
+            try:
+                district = self._resolve_valid_district(conn, raw_district)
+                if not district:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"Unknown or invalid district '{normalize_location_name(raw_district)}'", "code": "INVALID_LOCATION"},
+                    )
+                    return
+                climate_data = load_stored_climate_for_region(conn, {"district": district, "tehsil": tehsil_param})
+                daily_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT observation_date, temp_min, temp_max, precip_mm, data_source, retrieved_at
+                        FROM weather_observations
+                        WHERE LOWER(district) = LOWER(?)
+                        ORDER BY observation_date DESC
+                        LIMIT 30
+                        """,
+                        (district,),
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "district": district,
+                    "tehsil": tehsil_param or None,
+                    "available": bool(climate_data or daily_rows),
+                    "climate": climate_data,
+                    "recentDaily": daily_rows,
+                },
+            )
+            return
+
+        if path == "/api/sync/status":
+            self._send_json(HTTPStatus.OK, self.server.agri_sync.get_sync_status())
+            return
+
+        if path == "/api/market/overview":
+            self._send_json(HTTPStatus.OK, self.server.mandi_service.get_maharashtra_market_overview())
+            return
+
+        if path == "/api/market/markets":
+            qs = parse_qs(parsed.query)
+            raw_district = (qs.get("district") or [None])[0]
+            if not raw_district or not str(raw_district).strip():
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "district query parameter is required", "code": "VALIDATION_ERROR"},
+                )
+                return
+            conn_chk = get_connection(self.server.db_path, require_existing=True)
+            try:
+                district = self._resolve_valid_district(conn_chk, raw_district)
+            finally:
+                conn_chk.close()
+            if not district:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Unknown or invalid district '{normalize_location_name(raw_district)}'", "code": "INVALID_LOCATION"},
+                )
+                return
+            self._send_json(HTTPStatus.OK, self.server.mandi_service.list_district_markets(district))
             return
 
         if path == "/api/soil-reports" or path.startswith("/api/soil-reports/"):
@@ -925,6 +1055,21 @@ class RecommendationHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"district": district, "sync": sync_res})
             return
 
+        if path == "/api/sync/run":
+            scope = str(body.get("scope") or "all").strip().lower()
+            if scope not in ("all", "mandi", "market", "climate", "weather", "soil"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid sync scope", "code": "VALIDATION_ERROR"})
+                return
+            force_refresh = bool(body.get("force_refresh", body.get("forceRefresh", False)))
+            include_soil = bool(body.get("include_soil", body.get("includeSoil", False)))
+            sync_out = self.server.agri_sync.run_full_sync(
+                scope=scope,
+                force_refresh=force_refresh,
+                include_soil=include_soil,
+            )
+            self._send_json(HTTPStatus.OK, sync_out)
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found", "code": "NOT_FOUND"})
 
 
@@ -941,12 +1086,19 @@ def main() -> None:
 
     ensure_db_ready(args.db)
     server = RecommendationHTTPServer((args.host, args.port), RecommendationHandler, db_path=args.db)
+    stop_event = threading.Event()
+    auto_sync_flag = _env_str("ENABLE_AUTO_SYNC").lower()
+    if auto_sync_flag not in ("0", "false", "no", "off"):
+        interval_sec = _env_int("AUTO_SYNC_INTERVAL_SECONDS", 1800, min_val=120)
+        start_background_sync_scheduler(server.agri_sync, stop_event, interval_seconds=interval_sec)
+
     print(f"Hybrid Recommendation Python API running at http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()
 
 

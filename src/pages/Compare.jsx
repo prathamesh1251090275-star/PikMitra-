@@ -247,7 +247,7 @@ export default function Compare() {
                     {compareCrops.map(c => (
                       <td key={c.id} className="td-val">
                         {c.economic_score !== null && c.economic_score !== undefined
-                          ? formatScoreValue(c.economic_score)
+                          ? `${formatScoreValue(c.economic_score)}${c.economic_potential?.isIndicativeEstimate ? ` (${lang === 'mr' ? 'अंदाज' : 'Est.'})` : ''}`
                           : t('unavailableLabel')}
                       </td>
                     ))}

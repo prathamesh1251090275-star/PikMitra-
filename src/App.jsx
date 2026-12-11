@@ -12,7 +12,6 @@ import CropFacts from './pages/CropFacts';
 import Profile from './pages/Profile';
 import History from './pages/History';
 import Soil from './pages/Soil';
-import Market from './pages/Market';
 
 import BottomNav from './components/BottomNav';
 import LocationModal from './components/LocationModal';
@@ -40,7 +39,6 @@ function App() {
                 <Route path="/history" element={<History />} />
                 <Route path="/soil" element={<Soil />} />
                 <Route path="/soil-lab" element={<Soil />} />
-                <Route path="/market" element={<Market />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </div>

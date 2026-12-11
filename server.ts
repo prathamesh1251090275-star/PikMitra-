@@ -318,7 +318,7 @@ async function bootstrap(): Promise<void> {
   });
 
   app.use('/api', apiReadLimiter);
-  app.use(['/api/soil-gap', '/api/soil-reports', '/api/market/refresh', '/api/auth'], apiWriteLimiter);
+  app.use(['/api/soil-gap', '/api/soil-reports', '/api/market/refresh', '/api/sync/run', '/api/auth'], apiWriteLimiter);
 
   app.use('/api', express.json({ limit: MAX_BODY_LIMIT, strict: true }));
 
@@ -373,11 +373,13 @@ async function bootstrap(): Promise<void> {
       }
 
       const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+      const isBatchSyncRoute = req.path === '/sync/run' || req.path === '/market/refresh';
+      const reqTimeoutMs = isBatchSyncRoute ? Math.max(PYTHON_PROXY_TIMEOUT_MS, 45000) : PYTHON_PROXY_TIMEOUT_MS;
       const upstream = await fetch(targetUrl, {
         method: req.method,
         headers,
         body: hasBody ? JSON.stringify(req.body ?? {}) : undefined,
-        signal: AbortSignal.timeout(PYTHON_PROXY_TIMEOUT_MS),
+        signal: AbortSignal.timeout(reqTimeoutMs),
       });
 
       if (req.path === '/health' && upstream.ok) {

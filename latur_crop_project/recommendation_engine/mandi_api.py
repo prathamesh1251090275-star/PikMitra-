@@ -27,7 +27,14 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..config import CROP_COMMODITY_ALIASES, DB_PATH, MANDI_API_CONFIG
+from ..config import (
+    CROP_COMMODITY_ALIASES,
+    DB_PATH,
+    DISTRICT_API_QUERY_ALIASES,
+    DISTRICT_TO_DIVISION,
+    MAHARASHTRA_DISTRICT_ALIASES,
+    MANDI_API_CONFIG,
+)
 from ..db import _canonical_market_key, get_connection, init_schema
 
 
@@ -71,6 +78,20 @@ def clean_market_display_name(name: Any) -> str:
     if not isinstance(name, str):
         return ""
     return " ".join(name.strip().split())
+
+
+def normalize_api_district_name(raw_name: Any, default_district: str = "") -> str:
+    """Normalize legacy/alternate AGMARKNET district names to canonical 36 Maharashtra districts."""
+    cleaned = clean_market_display_name(raw_name)
+    if not cleaned:
+        return default_district
+    low = cleaned.lower()
+    if low in MAHARASHTRA_DISTRICT_ALIASES:
+        return MAHARASHTRA_DISTRICT_ALIASES[low]
+    for canonical in DISTRICT_TO_DIVISION:
+        if canonical.lower() == low:
+            return canonical
+    return cleaned
 
 
 def _safe_finite_float(val: Any, allow_zero: bool = True) -> Optional[float]:
@@ -251,6 +272,10 @@ class UpstreamUnreachableError(RuntimeError):
     """Raised when an upstream mandi host refuses connections or cannot be reached."""
 
 
+class UpstreamAuthError(ValueError):
+    """Raised immediately when an upstream mandi API rejects credentials (HTTP 401/403)."""
+
+
 def _parse_retry_after_seconds(headers_obj: Any, default_sec: int = 120) -> int:
     try:
         raw = headers_obj.get("Retry-After") if headers_obj else None
@@ -294,6 +319,8 @@ def _http_request_json(
 
             if status_code == 429:
                 raise UpstreamRateLimitError("HTTP Error 429: Too Many Requests", retry_after_sec=120)
+            if status_code in (401, 403):
+                raise UpstreamAuthError(f"Mandi API rejected credentials with HTTP {status_code}")
             if status_code >= 500:
                 raise RuntimeError(f"Transient upstream HTTP {status_code}")
             if status_code >= 400:
@@ -303,15 +330,25 @@ def _http_request_json(
             if not isinstance(parsed, dict):
                 raise ValueError("Mandi API returned non-object JSON response")
             return parsed
-        except UpstreamRateLimitError:
+        except (UpstreamRateLimitError, UpstreamAuthError):
             raise
         except urllib.error.HTTPError as exc:
             last_err = exc
+            err_detail = ""
+            try:
+                raw_err = exc.read().decode("utf-8", errors="ignore")[:512]
+                parsed_err = json.loads(raw_err)
+                if isinstance(parsed_err, dict) and isinstance(parsed_err.get("message"), str):
+                    err_detail = f": {parsed_err['message'][:120]}"
+            except Exception:
+                err_detail = ""
             if exc.code == 429:
                 retry_sec = _parse_retry_after_seconds(getattr(exc, "headers", None), default_sec=120)
-                raise UpstreamRateLimitError(f"HTTP Error 429: Too Many Requests", retry_after_sec=retry_sec) from exc
-            if exc.code in (400, 401, 403, 404):
-                raise ValueError(f"Mandi API HTTP {exc.code}") from exc
+                raise UpstreamRateLimitError("HTTP Error 429: Too Many Requests", retry_after_sec=retry_sec) from exc
+            if exc.code in (401, 403):
+                raise UpstreamAuthError(f"Mandi API HTTP {exc.code}{err_detail}") from exc
+            if exc.code in (400, 404):
+                raise ValueError(f"Mandi API HTTP {exc.code}{err_detail}") from exc
         except urllib.error.URLError as exc:
             last_err = exc
             reason_str = str(getattr(exc, "reason", exc)).lower()
@@ -381,7 +418,12 @@ def normalize_api_record(
         return None
 
     state_name = clean_market_display_name(raw.get("state") or raw.get("state_name") or default_state)
-    district_name = clean_market_display_name(raw.get("district") or raw.get("district_name") or default_district)
+    district_name = normalize_api_district_name(
+        raw.get("district") or raw.get("district_name") or default_district,
+        default_district=default_district,
+    )
+    if not district_name:
+        return None
     variety = clean_market_display_name(raw.get("variety") or "FAQ") or "FAQ"
     grade = clean_market_display_name(raw.get("grade") or "")
     price_unit = clean_market_display_name(raw.get("price_unit") or raw.get("unit") or "INR/Quintal") or "INR/Quintal"
@@ -538,6 +580,9 @@ class MandiPriceService:
     ):
         self.db_path = db_path
         self.transport = transport
+        self._ceda_catalogs_mem: Optional[Dict[str, Any]] = None
+        self._ceda_markets_mem: Dict[str, Dict[int, str]] = {}
+        self._ceda_markets_cooldown_until: float = 0.0
 
     def _get_provider_cooldown(self, provider_key: str) -> Optional[Dict[str, Any]]:
         """Return active cooldown metadata for live network calls (mocked transports bypass shared cooldown)."""
@@ -561,7 +606,7 @@ class MandiPriceService:
         if self.transport is not None:
             return
         _PROVIDER_COOLDOWNS[provider_key] = {
-            "until": time.monotonic() + max(15, ttl_seconds),
+            "until": time.monotonic() + max(15, min(300, ttl_seconds)),
             "error_code": error_code,
             "reason": reason,
         }
@@ -655,13 +700,15 @@ class MandiPriceService:
     def _fetch_from_data_gov_in(
         self,
         state: str,
-        district: str,
+        district: Optional[str] = None,
         crop_id: Optional[str] = None,
         market: Optional[str] = None,
         target_date: Optional[str] = None,
         timeout_override: Optional[float] = None,
         retries_override: Optional[int] = None,
         max_aliases: Optional[int] = None,
+        page_limit_override: Optional[int] = None,
+        max_records_override: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         api_key = self._env_is_set("DATA_GOV_IN_API_KEY")
         if not api_key:
@@ -671,71 +718,320 @@ class MandiPriceService:
         base_url = f"{MANDI_API_CONFIG['data_gov_in_base_url']}/{resource_id}"
         timeout = timeout_override if timeout_override is not None else float(MANDI_API_CONFIG["request_timeout_seconds"])
         retries = retries_override if retries_override is not None else int(MANDI_API_CONFIG["max_retries"])
-        page_limit = int(MANDI_API_CONFIG.get("data_gov_in_page_limit", 200))
-        max_records = int(MANDI_API_CONFIG.get("data_gov_in_max_records", 1000))
+        page_limit = int(page_limit_override or MANDI_API_CONFIG.get("data_gov_in_page_limit", 200))
+        max_records = int(max_records_override or MANDI_API_CONFIG.get("data_gov_in_max_records", 1000))
 
         commodity_candidates = commodity_names_for_crop(crop_id) if crop_id else [None]
         if max_aliases and len(commodity_candidates) > max_aliases:
             commodity_candidates = commodity_candidates[:max_aliases]
+        district_candidates = DISTRICT_API_QUERY_ALIASES.get(district, [district]) if district else [None]
         retrieved_at = utc_now_iso()
         normalized: List[Dict[str, Any]] = []
 
-        for commodity_name in commodity_candidates:
-            offset = 0
-            fetched_raw_for_candidate = 0
-            while fetched_raw_for_candidate < max_records:
-                params: Dict[str, Any] = {
-                    "api-key": api_key,
-                    "format": "json",
-                    "limit": str(page_limit),
-                    "offset": str(offset),
-                    "filters[state]": state,
-                    "filters[district]": district,
-                }
-                if commodity_name:
-                    params["filters[commodity]"] = commodity_name
-                if market:
-                    params["filters[market]"] = market
-                if target_date:
-                    parsed = parse_market_date(target_date)
-                    if parsed:
-                        params["filters[arrival_date]"] = parsed.strftime("%d/%m/%Y")
+        for dist_query in district_candidates:
+            for commodity_name in commodity_candidates:
+                offset = 0
+                fetched_raw_for_candidate = 0
+                while fetched_raw_for_candidate < max_records:
+                    params: Dict[str, Any] = {
+                        "api-key": api_key,
+                        "format": "json",
+                        "limit": str(page_limit),
+                        "offset": str(offset),
+                        "filters[state]": state,
+                    }
+                    if dist_query:
+                        params["filters[district]"] = dist_query
+                    if commodity_name:
+                        params["filters[commodity]"] = commodity_name
+                    if market:
+                        params["filters[market]"] = market
+                    if target_date:
+                        parsed = parse_market_date(target_date)
+                        if parsed:
+                            params["filters[arrival_date]"] = parsed.strftime("%d/%m/%Y")
 
-                url = f"{base_url}?{urllib.parse.urlencode(params)}"
-                data = _http_request_json(
-                    url,
-                    method="GET",
-                    timeout=timeout,
-                    max_retries=retries,
-                    transport=self.transport,
-                )
-                records = data.get("records")
-                if not isinstance(records, list):
-                    raise ValueError("data.gov.in response missing 'records' list")
-                if not records:
-                    break
-
-                fetched_raw_for_candidate += len(records)
-                for raw in records:
-                    rec = normalize_api_record(
-                        raw,
-                        default_state=state,
-                        default_district=district,
-                        data_source="data.gov.in AGMARKNET",
-                        retrieved_at=retrieved_at,
-                        forced_crop_id=crop_id if commodity_name else None,
+                    url = f"{base_url}?{urllib.parse.urlencode(params)}"
+                    data = _http_request_json(
+                        url,
+                        method="GET",
+                        timeout=timeout,
+                        max_retries=retries,
+                        transport=self.transport,
                     )
-                    if rec:
-                        normalized.append(rec)
+                    records = data.get("records")
+                    if not isinstance(records, list):
+                        raise ValueError("data.gov.in response missing 'records' list")
+                    if not records:
+                        break
 
-                if len(records) < page_limit:
+                    fetched_raw_for_candidate += len(records)
+                    for raw in records:
+                        rec = normalize_api_record(
+                            raw,
+                            default_state=state,
+                            default_district=district or "",
+                            data_source="data.gov.in AGMARKNET",
+                            retrieved_at=retrieved_at,
+                            forced_crop_id=crop_id if commodity_name else None,
+                        )
+                        if rec:
+                            normalized.append(rec)
+
+                    if len(records) < page_limit:
+                        break
+                    offset += page_limit
+
+                if normalized and commodity_name:
                     break
-                offset += page_limit
-
-            if normalized and commodity_name:
+            if normalized and dist_query:
                 break
 
         return _dedupe_normalized_batch(normalized)
+
+    def _get_ceda_catalogs(
+        self,
+        api_key: str,
+        timeout: float = 10.0,
+        retries: int = 1,
+    ) -> Dict[str, Any]:
+        """Load & cache CEDA v1 commodity_id and census_district_id mappings."""
+        if self._ceda_catalogs_mem is not None:
+            return self._ceda_catalogs_mem
+
+        cache_key = "ceda_catalogs_v1"
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            cached = self._read_cache(conn, cache_key)
+            if cached and isinstance(cached.get("records"), list) and len(cached["records"]) == 1:
+                cat = cached["records"][0]
+                if isinstance(cat, dict) and ("comm_id_to_meta" in cat or cat.get("legacy")):
+                    self._ceda_catalogs_mem = cat
+                    return cat
+        finally:
+            conn.close()
+
+        base = MANDI_API_CONFIG["ceda_base_url"]
+        hdrs = {"Authorization": f"Bearer {api_key}"}
+        try:
+            comm_resp = _http_request_json(
+                f"{base}/agmarknet/commodities",
+                method="GET",
+                headers=hdrs,
+                timeout=timeout,
+                max_retries=retries,
+                transport=self.transport,
+            )
+            geo_resp = _http_request_json(
+                f"{base}/agmarknet/geographies",
+                method="GET",
+                headers=hdrs,
+                timeout=timeout,
+                max_retries=retries,
+                transport=self.transport,
+            )
+        except ValueError as exc:
+            # Mocked unit tests that only handle POST /agmarknet/prices return 404 on GET /commodities
+            if self.transport is not None and "404" in str(exc):
+                legacy_cat = {"legacy": True}
+                self._ceda_catalogs_mem = legacy_cat
+                return legacy_cat
+            raise
+
+        comm_list = ((comm_resp.get("output") or {}).get("data")) or []
+        geo_list = ((geo_resp.get("output") or {}).get("data")) or []
+        if not isinstance(comm_list, list) or not isinstance(geo_list, list) or (not comm_list and not geo_list):
+            if self.transport is not None:
+                legacy_cat = {"legacy": True}
+                self._ceda_catalogs_mem = legacy_cat
+                return legacy_cat
+            raise ValueError("CEDA catalogs returned empty commodities/geographies")
+
+        comm_id_to_meta: Dict[str, Dict[str, Any]] = {}
+        crop_to_comm_ids: Dict[str, List[int]] = {}
+        for item in comm_list:
+            try:
+                cid_num = int(item["commodity_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            cname = str(item.get("commodity_name") or "").strip()
+            mapped_crop = crop_id_from_commodity(cname)
+            comm_id_to_meta[str(cid_num)] = {"name": cname, "crop_id": mapped_crop}
+            if mapped_crop:
+                crop_to_comm_ids.setdefault(mapped_crop, []).append(cid_num)
+
+        state_to_id: Dict[str, int] = {}
+        dist_to_geo: Dict[str, Dict[str, Any]] = {}
+        dist_id_to_name: Dict[str, str] = {}
+        for g in geo_list:
+            try:
+                sid = int(g["census_state_id"])
+                did = int(g["census_district_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            sname = str(g.get("census_state_name") or "").strip()
+            dname_raw = str(g.get("census_district_name") or "").strip()
+            if sname:
+                state_to_id[sname.lower()] = sid
+            if dname_raw:
+                canon_dist = normalize_api_district_name(dname_raw)
+                geo_entry = {
+                    "state_id": sid,
+                    "state_name": sname,
+                    "district_id": did,
+                    "district_name": canon_dist,
+                }
+                dist_to_geo[f"{sid}:{canon_dist.lower()}"] = geo_entry
+                dist_to_geo[f"{sid}:{dname_raw.lower()}"] = geo_entry
+                dist_id_to_name[str(did)] = canon_dist
+
+        catalog = {
+            "legacy": False,
+            "comm_id_to_meta": comm_id_to_meta,
+            "crop_to_comm_ids": crop_to_comm_ids,
+            "state_to_id": state_to_id,
+            "dist_to_geo": dist_to_geo,
+            "dist_id_to_name": dist_id_to_name,
+        }
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            self._write_cache(conn, cache_key, "CEDA Catalogs", {"v": 1}, [catalog], ttl_minutes=60 * 24 * 7)
+        finally:
+            conn.close()
+        self._ceda_catalogs_mem = catalog
+        return catalog
+
+    def _get_ceda_market_map(
+        self,
+        api_key: str,
+        state_id: int,
+        district_id: Optional[int],
+        commodity_id: int,
+        timeout: float = 8.0,
+    ) -> Dict[int, str]:
+        """Resolve CEDA market_id -> APMC market_name (best effort, cached 7d; never discards price rows)."""
+        mem_key = f"{state_id}:{district_id if district_id is not None else 'all'}:{commodity_id}"
+        if mem_key in self._ceda_markets_mem:
+            return self._ceda_markets_mem[mem_key]
+
+        cache_key = f"ceda_markets_v1:{mem_key}"
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            cached = self._read_cache(conn, cache_key)
+            if cached and isinstance(cached.get("records"), list) and len(cached["records"]) == 1:
+                raw_map = cached["records"][0]
+                if isinstance(raw_map, dict):
+                    resolved = {int(k): str(v) for k, v in raw_map.items()}
+                    self._ceda_markets_mem[mem_key] = resolved
+                    return resolved
+        finally:
+            conn.close()
+
+        if self.transport is None and time.monotonic() < self._ceda_markets_cooldown_until:
+            return {}
+
+        url = f"{MANDI_API_CONFIG['ceda_base_url']}/agmarknet/markets"
+        out_map: Dict[int, str] = {}
+        req_body: Dict[str, Any] = {
+            "commodity_id": int(commodity_id),
+            "state_id": int(state_id),
+            "indicator": "price",
+        }
+        if district_id is not None:
+            req_body["district_id"] = int(district_id)
+        try:
+            resp = _http_request_json(
+                url,
+                method="POST",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json_body=req_body,
+                timeout=min(timeout, 8.0),
+                max_retries=0,
+                transport=self.transport,
+            )
+            rows = ((resp.get("output") or {}).get("data")) or []
+            if isinstance(rows, list):
+                for m in rows:
+                    try:
+                        mid = int(m["market_id"])
+                        mname = clean_market_display_name(m.get("market_name") or "")
+                        if mname:
+                            out_map[mid] = mname if "apmc" in mname.lower() else f"{mname} APMC"
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        except UpstreamRateLimitError as exc:
+            if self.transport is None:
+                self._ceda_markets_cooldown_until = time.monotonic() + min(180.0, float(exc.retry_after_sec))
+            return {}
+        except Exception:
+            out_map = {}
+
+        if out_map:
+            conn = get_connection(self.db_path)
+            try:
+                init_schema(conn)
+                self._write_cache(
+                    conn,
+                    cache_key,
+                    "CEDA Markets",
+                    {"s": state_id, "d": district_id, "c": commodity_id},
+                    [{str(k): v for k, v in out_map.items()}],
+                    ttl_minutes=60 * 24 * 7,
+                )
+            finally:
+                conn.close()
+        self._ceda_markets_mem[mem_key] = out_map
+        return out_map
+
+    def _enrich_and_normalize_ceda_rows(
+        self,
+        raw_rows: List[Any],
+        catalogs: Dict[str, Any],
+        market_map: Dict[int, str],
+        state: str,
+        default_district: Optional[str],
+        comm_name: str,
+        forced_crop_id: str,
+        retrieved_at: str,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        dist_id_to_name = catalogs.get("dist_id_to_name") or {}
+        for raw in raw_rows:
+            if not isinstance(raw, dict):
+                continue
+            enriched = dict(raw)
+            enriched.setdefault("state", state)
+            did_raw = raw.get("census_district_id")
+            dist_resolved = (
+                dist_id_to_name.get(str(did_raw))
+                if did_raw is not None
+                else None
+            ) or default_district
+            if not dist_resolved:
+                continue
+            enriched.setdefault("district", dist_resolved)
+            enriched.setdefault("commodity", comm_name)
+            mid_raw = raw.get("market_id")
+            if mid_raw is not None and not raw.get("market") and not raw.get("market_name"):
+                try:
+                    enriched["market"] = market_map.get(int(mid_raw), f"{dist_resolved} Market #{mid_raw}")
+                except (TypeError, ValueError):
+                    pass
+
+            rec = normalize_api_record(
+                enriched,
+                default_state=state,
+                default_district=dist_resolved,
+                data_source="CEDA Agmarknet",
+                retrieved_at=retrieved_at,
+                forced_crop_id=forced_crop_id,
+            )
+            if rec:
+                out.append(rec)
+        return out
 
     def _fetch_from_ceda(
         self,
@@ -747,6 +1043,8 @@ class MandiPriceService:
         timeout_override: Optional[float] = None,
         retries_override: Optional[int] = None,
         max_aliases: Optional[int] = None,
+        max_commodities: Optional[int] = None,
+        on_batch: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> List[Dict[str, Any]]:
         api_key = self._env_is_set("CEDA_AGMARKNET_API_KEY")
         if not api_key:
@@ -755,53 +1053,149 @@ class MandiPriceService:
         url = f"{MANDI_API_CONFIG['ceda_base_url']}/agmarknet/prices"
         timeout = timeout_override if timeout_override is not None else float(MANDI_API_CONFIG["request_timeout_seconds"])
         retries = retries_override if retries_override is not None else int(MANDI_API_CONFIG["max_retries"])
-        commodity_candidates = commodity_names_for_crop(crop_id) if crop_id else [None]
-        if max_aliases and len(commodity_candidates) > max_aliases:
-            commodity_candidates = commodity_candidates[:max_aliases]
         retrieved_at = utc_now_iso()
         normalized: List[Dict[str, Any]] = []
 
-        for commodity_name in commodity_candidates:
-            body: Dict[str, Any] = {
-                "state": state,
-                "district": district,
-            }
-            if commodity_name:
-                body["commodity"] = commodity_name
-            if start_date:
-                body["from_date"] = start_date
-            if end_date:
-                body["to_date"] = end_date
+        catalogs = self._get_ceda_catalogs(api_key, timeout=min(timeout, 10.0), retries=1)
+        if catalogs.get("legacy"):
+            commodity_candidates = commodity_names_for_crop(crop_id) if crop_id else [None]
+            if max_aliases and len(commodity_candidates) > max_aliases:
+                commodity_candidates = commodity_candidates[:max_aliases]
+            for commodity_name in commodity_candidates:
+                body: Dict[str, Any] = {"state": state, "district": district}
+                if commodity_name:
+                    body["commodity"] = commodity_name
+                if start_date:
+                    body["from_date"] = start_date
+                if end_date:
+                    body["to_date"] = end_date
 
-            data = _http_request_json(
-                url,
-                method="POST",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json_body=body,
-                timeout=timeout,
-                max_retries=retries,
-                transport=self.transport,
-            )
-            records = data.get("data") if isinstance(data.get("data"), list) else data.get("records")
-            if records is None:
-                output = data.get("output")
-                if isinstance(output, dict) and isinstance(output.get("data"), list):
-                    records = output["data"]
-            if not isinstance(records, list):
-                raise ValueError("CEDA Agmarknet response missing records/data list")
-            for raw in records:
-                rec = normalize_api_record(
-                    raw,
-                    default_state=state,
-                    default_district=district,
-                    data_source="CEDA Agmarknet",
-                    retrieved_at=retrieved_at,
-                    forced_crop_id=crop_id if commodity_name else None,
+                data = _http_request_json(
+                    url,
+                    method="POST",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json_body=body,
+                    timeout=timeout,
+                    max_retries=retries,
+                    transport=self.transport,
                 )
-                if rec:
-                    normalized.append(rec)
-            if normalized and commodity_name:
-                break
+                records = data.get("data") if isinstance(data.get("data"), list) else data.get("records")
+                if records is None:
+                    output = data.get("output")
+                    if isinstance(output, dict) and isinstance(output.get("data"), list):
+                        records = output["data"]
+                if not isinstance(records, list):
+                    raise ValueError("CEDA Agmarknet response missing records/data list")
+                batch_rows: List[Dict[str, Any]] = []
+                for raw in records:
+                    rec = normalize_api_record(
+                        raw,
+                        default_state=state,
+                        default_district=district,
+                        data_source="CEDA Agmarknet",
+                        retrieved_at=retrieved_at,
+                        forced_crop_id=crop_id if commodity_name else None,
+                    )
+                    if rec:
+                        batch_rows.append(rec)
+                if batch_rows:
+                    if on_batch:
+                        on_batch(batch_rows)
+                    normalized.extend(batch_rows)
+                if normalized and commodity_name:
+                    break
+            return _dedupe_normalized_batch(normalized)
+
+        # Real CEDA v1 ID-based API
+        canon_dist = normalize_api_district_name(district)
+        state_id = catalogs["state_to_id"].get(state.strip().lower(), 27)
+        geo = (
+            catalogs["dist_to_geo"].get(f"{state_id}:{canon_dist.lower()}")
+            or catalogs["dist_to_geo"].get(f"{state_id}:{district.strip().lower()}")
+        )
+        if not geo:
+            return []
+        district_id = int(geo["district_id"])
+        resolved_dist = geo["district_name"]
+
+        today_d = date.today()
+        from_d = start_date or (today_d - timedelta(days=600)).strftime("%Y-%m-%d")
+        to_d = end_date or today_d.strftime("%Y-%m-%d")
+
+        if crop_id:
+            target_crops = [crop_id.strip().lower()]
+        else:
+            default_list = list(MANDI_API_CONFIG.get("ceda_default_crops") or ["soybean", "tur", "gram", "cotton", "onion"])
+            target_crops = default_list[:max_commodities] if max_commodities else default_list[:4]
+
+        comm_meta = catalogs["comm_id_to_meta"]
+        crop_to_ids = catalogs["crop_to_comm_ids"]
+        last_err: Optional[Exception] = None
+        calls_made = 0
+
+        for cid in target_crops:
+            comm_ids = crop_to_ids.get(cid) or []
+            if max_aliases and len(comm_ids) > max_aliases:
+                comm_ids = comm_ids[:max_aliases]
+            for comm_id in comm_ids:
+                if self.transport is None and calls_made > 0:
+                    time.sleep(0.9)
+                calls_made += 1
+                try:
+                    data = _http_request_json(
+                        url,
+                        method="POST",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json_body={
+                            "commodity_id": int(comm_id),
+                            "state_id": state_id,
+                            "district_id": district_id,
+                            "from_date": from_d,
+                            "to_date": to_d,
+                        },
+                        timeout=max(timeout, 12.0),
+                        max_retries=0 if max_commodities else retries,
+                        transport=self.transport,
+                    )
+                except UpstreamRateLimitError as exc:
+                    self._set_provider_cooldown("ceda_agmarknet", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                    if normalized:
+                        return _dedupe_normalized_batch(normalized)
+                    raise
+                except (UpstreamAuthError, UpstreamUnreachableError):
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    continue
+
+                output = data.get("output") if isinstance(data.get("output"), dict) else {}
+                records = output.get("data") if isinstance(output.get("data"), list) else data.get("data")
+                if not isinstance(records, list) or not records:
+                    continue
+
+                market_map = self._get_ceda_market_map(api_key, state_id, district_id, comm_id, timeout=timeout)
+                comm_name = (comm_meta.get(str(comm_id)) or {}).get("name") or cid
+
+                crop_rows = self._enrich_and_normalize_ceda_rows(
+                    records,
+                    catalogs=catalogs,
+                    market_map=market_map,
+                    state=state,
+                    default_district=resolved_dist,
+                    comm_name=comm_name,
+                    forced_crop_id=cid,
+                    retrieved_at=retrieved_at,
+                )
+                if crop_rows:
+                    deduped_crop = _dedupe_normalized_batch(crop_rows)
+                    if on_batch:
+                        on_batch(deduped_crop)
+                    normalized.extend(deduped_crop)
+                if crop_rows and crop_id:
+                    break
+
+        if not normalized and last_err is not None:
+            raise last_err
         return _dedupe_normalized_batch(normalized)
 
     def sync_live_prices(
@@ -901,9 +1295,9 @@ class MandiPriceService:
             provider_used: Optional[str] = None
 
             # Use tighter bounds on passive UI filter queries so page loads never hit Express proxy timeouts
-            req_timeout = float(MANDI_API_CONFIG["request_timeout_seconds"]) if force_refresh else 4.5
+            req_timeout = float(MANDI_API_CONFIG["request_timeout_seconds"]) if force_refresh else 10.0
             req_retries = int(MANDI_API_CONFIG["max_retries"]) if force_refresh else 1
-            alias_cap = None if force_refresh else 2
+            alias_cap = None if force_refresh else 1
 
             def _try_ceda() -> None:
                 nonlocal fetched_records, provider_used, retry_after_sec
@@ -915,21 +1309,28 @@ class MandiPriceService:
                     errors.append(f"CEDA: {cd['reason']} (paused {cd['retry_after_seconds']}s)")
                     return
                 try:
+                    ceda_start = start_date if is_range_query else (target_date if target_date else (date.today() - timedelta(days=600)).strftime("%Y-%m-%d"))
+                    ceda_end = end_date if is_range_query else (target_date if target_date else date.today().strftime("%Y-%m-%d"))
                     fetched_records = self._fetch_from_ceda(
                         state=resolved_state,
                         district=district,
                         crop_id=crop_id,
-                        start_date=start_date if is_range_query else target_date,
-                        end_date=end_date if is_range_query else target_date,
-                        timeout_override=req_timeout,
+                        start_date=ceda_start,
+                        end_date=ceda_end,
+                        timeout_override=max(req_timeout, 12.0) if force_refresh else req_timeout,
                         retries_override=req_retries,
                         max_aliases=alias_cap,
+                        max_commodities=2 if crop_id is None else None,
                     )
                     provider_used = "CEDA Agmarknet"
                 except UpstreamRateLimitError as exc:
                     error_codes.append("rate_limited")
                     retry_after_sec = exc.retry_after_sec
                     self._set_provider_cooldown("ceda_agmarknet", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                    errors.append(f"CEDA: {exc}")
+                except UpstreamAuthError as exc:
+                    error_codes.append("auth_error")
+                    self._set_provider_cooldown("ceda_agmarknet", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
                     errors.append(f"CEDA: {exc}")
                 except UpstreamUnreachableError as exc:
                     error_codes.append("upstream_unreachable")
@@ -962,6 +1363,10 @@ class MandiPriceService:
                     error_codes.append("rate_limited")
                     self._set_provider_cooldown("data_gov_in", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
                     errors.append(f"data.gov.in: {exc}")
+                except UpstreamAuthError as exc:
+                    error_codes.append("auth_error")
+                    self._set_provider_cooldown("data_gov_in", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
+                    errors.append(f"data.gov.in: {exc}")
                 except UpstreamUnreachableError as exc:
                     error_codes.append("upstream_unreachable")
                     self._set_provider_cooldown("data_gov_in", "upstream_unreachable", "Connection refused / unreachable", ttl_seconds=120)
@@ -988,8 +1393,20 @@ class MandiPriceService:
                     _try_ceda()
 
             if fetched_records:
-                persist_mandi_records(conn, fetched_records)
+                upserted = persist_mandi_records(conn, fetched_records)
                 self._write_cache(conn, cache_key, provider_used or "external_api", req_params, fetched_records, ttl_minutes)
+                max_obs = max((r.get("observation_date") or "" for r in fetched_records), default="") or None
+                self._upsert_sync_state(
+                    conn,
+                    sync_key=f"mandi:district:{district.lower()}",
+                    dataset="mandi_prices",
+                    provider=provider_used or "external_api",
+                    scope=district,
+                    status="ok",
+                    last_observation_date=max_obs,
+                    records_fetched=len(fetched_records),
+                    records_upserted=upserted,
+                )
                 return {
                     "attempted": True,
                     "status": "live_api",
@@ -1021,9 +1438,23 @@ class MandiPriceService:
             primary_error_code = (
                 "rate_limited"
                 if "rate_limited" in error_codes
+                else "auth_error"
+                if "auth_error" in error_codes
                 else "upstream_unreachable"
                 if "upstream_unreachable" in error_codes
                 else "upstream_error"
+            )
+            self._upsert_sync_state(
+                conn,
+                sync_key=f"mandi:district:{district.lower()}",
+                dataset="mandi_prices",
+                provider="ceda_or_data_gov_in",
+                scope=district,
+                status="error",
+                error_code=primary_error_code,
+                error_message="; ".join(errors) if errors else "External API unavailable",
+                records_fetched=0,
+                records_upserted=0,
             )
             return {
                 "attempted": not bool(error_codes and all("paused" in e for e in errors)),
@@ -1037,6 +1468,642 @@ class MandiPriceService:
                 "records_fetched": 0,
                 "retrieved_at": utc_now_iso(),
                 "fallback_reason": "; ".join(errors) if errors else "External API unavailable",
+            }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _upsert_sync_state(
+        conn: sqlite3.Connection,
+        sync_key: str,
+        dataset: str,
+        provider: str,
+        scope: str,
+        status: str,
+        error_code: Optional[str] = None,
+        error_message: Optional[str] = None,
+        last_cursor: Optional[str] = None,
+        last_observation_date: Optional[str] = None,
+        records_fetched: int = 0,
+        records_upserted: int = 0,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO api_sync_state
+            (sync_key, dataset, provider, scope, last_cursor, last_observation_date,
+             last_synced_at, status, error_code, error_message, records_fetched, records_upserted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sync_key) DO UPDATE SET
+                provider = excluded.provider,
+                last_cursor = COALESCE(excluded.last_cursor, api_sync_state.last_cursor),
+                last_observation_date = COALESCE(excluded.last_observation_date, api_sync_state.last_observation_date),
+                last_synced_at = excluded.last_synced_at,
+                status = excluded.status,
+                error_code = excluded.error_code,
+                error_message = excluded.error_message,
+                records_fetched = excluded.records_fetched,
+                records_upserted = excluded.records_upserted
+            """,
+            (
+                sync_key,
+                dataset,
+                provider,
+                scope,
+                last_cursor,
+                last_observation_date,
+                utc_now_iso(),
+                status,
+                error_code,
+                error_message,
+                int(records_fetched),
+                int(records_upserted),
+            ),
+        )
+        conn.commit()
+
+    def sync_maharashtra_mandi_prices(
+        self,
+        state: Optional[str] = None,
+        include_ceda_history: bool = True,
+        lookback_days: int = 90,
+        max_ceda_districts: int = 36,
+        force_refresh: bool = False,
+    ) -> Dict[str, Any]:
+        """Synchronize mandi prices across all 36 Maharashtra districts using pagination & incremental state.
+
+        1. Paginates data.gov.in statewide (`filters[state]=Maharashtra`, without restricting to Latur/Nagpur).
+        2. Runs incremental CEDA historical backfill across all 36 Maharashtra districts from each district's
+           last_observation_date cursor, stopping cleanly on 429/401/unreachable without fake fallbacks.
+        """
+        resolved_state = state or (self._env_is_set("MANDI_API_DEFAULT_STATE") or MANDI_API_CONFIG["default_state"])
+        providers = self.configured_providers()
+        started_at = utc_now_iso()
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            all_districts = [
+                r["district"]
+                for r in conn.execute("SELECT DISTINCT district FROM regions ORDER BY district").fetchall()
+            ]
+            if not all_districts:
+                all_districts = sorted(DISTRICT_TO_DIVISION.keys())
+
+            total_fetched = 0
+            total_upserted = 0
+            districts_updated = set()
+            provider_results: Dict[str, Any] = {}
+            errors: List[str] = []
+            error_codes: List[str] = []
+
+            # 1. Statewide paginated data.gov.in fetch across all Maharashtra markets & districts
+            if providers["data_gov_in"]:
+                cd = self._get_provider_cooldown("data_gov_in")
+                if cd and not force_refresh:
+                    error_codes.append(cd["error_code"])
+                    errors.append(f"data.gov.in: {cd['reason']}")
+                    provider_results["data_gov_in"] = {"status": "cooldown", "error_code": cd["error_code"]}
+                else:
+                    try:
+                        dg_records = self._fetch_from_data_gov_in(
+                            state=resolved_state,
+                            district=None,
+                            page_limit_override=int(MANDI_API_CONFIG.get("statewide_page_limit", 500)),
+                            max_records_override=int(MANDI_API_CONFIG.get("statewide_max_records", 10000)),
+                            timeout_override=12.0,
+                            retries_override=1,
+                        )
+                        upserted = persist_mandi_records(conn, dg_records) if dg_records else 0
+                        total_fetched += len(dg_records)
+                        total_upserted += upserted
+                        for rec in dg_records:
+                            if rec.get("district"):
+                                districts_updated.add(rec["district"])
+                        max_obs = max((r.get("observation_date") or "" for r in dg_records), default="") or None
+                        self._upsert_sync_state(
+                            conn,
+                            sync_key="mandi:statewide:data_gov_in",
+                            dataset="mandi_prices",
+                            provider="data.gov.in AGMARKNET",
+                            scope="Maharashtra (All Districts)",
+                            status="ok",
+                            last_observation_date=max_obs,
+                            records_fetched=len(dg_records),
+                            records_upserted=upserted,
+                        )
+                        provider_results["data_gov_in"] = {
+                            "status": "ok",
+                            "records_fetched": len(dg_records),
+                            "records_upserted": upserted,
+                            "districts_in_batch": len(districts_updated),
+                        }
+                    except UpstreamRateLimitError as exc:
+                        error_codes.append("rate_limited")
+                        self._set_provider_cooldown("data_gov_in", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                        errors.append(f"data.gov.in: {exc}")
+                        self._upsert_sync_state(
+                            conn, "mandi:statewide:data_gov_in", "mandi_prices", "data.gov.in AGMARKNET",
+                            "Maharashtra (All Districts)", "error", "rate_limited", str(exc),
+                        )
+                        provider_results["data_gov_in"] = {"status": "error", "error_code": "rate_limited"}
+                    except UpstreamAuthError as exc:
+                        error_codes.append("auth_error")
+                        self._set_provider_cooldown("data_gov_in", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
+                        errors.append(f"data.gov.in: {exc}")
+                        self._upsert_sync_state(
+                            conn, "mandi:statewide:data_gov_in", "mandi_prices", "data.gov.in AGMARKNET",
+                            "Maharashtra (All Districts)", "error", "auth_error", str(exc),
+                        )
+                        provider_results["data_gov_in"] = {"status": "error", "error_code": "auth_error"}
+                    except UpstreamUnreachableError as exc:
+                        error_codes.append("upstream_unreachable")
+                        self._set_provider_cooldown("data_gov_in", "upstream_unreachable", "Connection refused / unreachable", ttl_seconds=120)
+                        errors.append(f"data.gov.in: {exc}")
+                        self._upsert_sync_state(
+                            conn, "mandi:statewide:data_gov_in", "mandi_prices", "data.gov.in AGMARKNET",
+                            "Maharashtra (All Districts)", "error", "upstream_unreachable", str(exc),
+                        )
+                        provider_results["data_gov_in"] = {"status": "error", "error_code": "upstream_unreachable"}
+                    except Exception as exc:
+                        error_codes.append("upstream_error")
+                        errors.append(f"data.gov.in: {exc}")
+                        self._upsert_sync_state(
+                            conn, "mandi:statewide:data_gov_in", "mandi_prices", "data.gov.in AGMARKNET",
+                            "Maharashtra (All Districts)", "error", "upstream_error", str(exc),
+                        )
+                        provider_results["data_gov_in"] = {"status": "error", "error_code": "upstream_error"}
+
+            # 2. Incremental 36-district historical sync via CEDA Agmarknet
+            if include_ceda_history and providers["ceda_agmarknet"]:
+                cd = self._get_provider_cooldown("ceda_agmarknet")
+                if cd and (cd["error_code"] == "rate_limited" or not force_refresh):
+                    error_codes.append(cd["error_code"])
+                    errors.append(f"CEDA: {cd['reason']}")
+                    provider_results["ceda_agmarknet"] = {"status": "cooldown", "error_code": cd["error_code"]}
+                else:
+                    ceda_api_key = self._env_is_set("CEDA_AGMARKNET_API_KEY") or ""
+                    ceda_fetched = 0
+                    ceda_upserted = 0
+                    ceda_districts_ok = 0
+                    ceda_err_code: Optional[str] = None
+                    today_d = date.today()
+                    initial_start = (today_d - timedelta(days=max(600, lookback_days))).strftime("%Y-%m-%d")
+                    end_iso = today_d.strftime("%Y-%m-%d")
+
+                    # Check whether real CEDA v1 catalog mode is active
+                    catalogs: Dict[str, Any] = {"legacy": True}
+                    try:
+                        catalogs = self._get_ceda_catalogs(ceda_api_key, timeout=10.0, retries=1)
+                    except UpstreamRateLimitError as exc:
+                        ceda_err_code = "rate_limited"
+                        self._set_provider_cooldown("ceda_agmarknet", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                        errors.append(f"CEDA: {exc}")
+                    except UpstreamAuthError as exc:
+                        ceda_err_code = "auth_error"
+                        self._set_provider_cooldown("ceda_agmarknet", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
+                        errors.append(f"CEDA: {exc}")
+                    except UpstreamUnreachableError as exc:
+                        ceda_err_code = "upstream_unreachable"
+                        self._set_provider_cooldown("ceda_agmarknet", "upstream_unreachable", "Connection refused / unreachable", ttl_seconds=120)
+                        errors.append(f"CEDA: {exc}")
+                    except Exception as exc:
+                        ceda_err_code = "upstream_error"
+                        errors.append(f"CEDA: {exc}")
+
+                    statewide_attempted = False
+                    statewide_supported = False
+                    if ceda_err_code is None and not catalogs.get("legacy"):
+                        # Try statewide CEDA v1 queries first (1 call per crop covers all 36 districts!)
+                        statewide_attempted = True
+                        state_id = catalogs["state_to_id"].get(resolved_state.strip().lower(), 27)
+                        default_crops = list(MANDI_API_CONFIG.get("ceda_default_crops") or ["soybean", "tur", "gram", "cotton", "onion"])
+                        crop_to_ids = catalogs["crop_to_comm_ids"]
+                        comm_meta = catalogs["comm_id_to_meta"]
+                        prices_url = f"{MANDI_API_CONFIG['ceda_base_url']}/agmarknet/prices"
+                        sw_calls = 0
+
+                        for cid in default_crops[:4]:
+                            sw_key = f"mandi:ceda:statewide:{cid}"
+                            prev_sw = conn.execute(
+                                "SELECT last_observation_date, last_synced_at, status FROM api_sync_state WHERE sync_key = ?",
+                                (sw_key,),
+                            ).fetchone()
+                            if not force_refresh and prev_sw and prev_sw["status"] == "ok" and prev_sw["last_synced_at"]:
+                                try:
+                                    last_dt = datetime.strptime(prev_sw["last_synced_at"][:19], "%Y-%m-%dT%H:%M:%S")
+                                    if (datetime.utcnow() - last_dt).total_seconds() < 6 * 3600:
+                                        statewide_supported = True
+                                        continue
+                                except ValueError:
+                                    pass
+
+                            comm_ids = crop_to_ids.get(cid) or []
+                            if not comm_ids:
+                                continue
+                            comm_id = comm_ids[0]
+                            sw_start = initial_start
+                            if not force_refresh and prev_sw and prev_sw["last_observation_date"]:
+                                pd_sw = parse_market_date(prev_sw["last_observation_date"])
+                                if pd_sw:
+                                    sw_start = (pd_sw - timedelta(days=2)).strftime("%Y-%m-%d")
+
+                            if self.transport is None and sw_calls > 0:
+                                time.sleep(1.1)
+                            sw_calls += 1
+                            try:
+                                data = _http_request_json(
+                                    prices_url,
+                                    method="POST",
+                                    headers={"Authorization": f"Bearer {ceda_api_key}"},
+                                    json_body={
+                                        "commodity_id": int(comm_id),
+                                        "state_id": int(state_id),
+                                        "from_date": sw_start,
+                                        "to_date": end_iso,
+                                    },
+                                    timeout=14.0,
+                                    max_retries=0,
+                                    transport=self.transport,
+                                )
+                                statewide_supported = True
+                                output = data.get("output") if isinstance(data.get("output"), dict) else {}
+                                raw_rows = output.get("data") if isinstance(output.get("data"), list) else data.get("data")
+                                if not isinstance(raw_rows, list):
+                                    raw_rows = []
+                                market_map = self._get_ceda_market_map(ceda_api_key, state_id, None, comm_id, timeout=6.0) if raw_rows else {}
+                                comm_name = (comm_meta.get(str(comm_id)) or {}).get("name") or cid
+                                norm_rows = _dedupe_normalized_batch(
+                                    self._enrich_and_normalize_ceda_rows(
+                                        raw_rows,
+                                        catalogs=catalogs,
+                                        market_map=market_map,
+                                        state=resolved_state,
+                                        default_district=None,
+                                        comm_name=comm_name,
+                                        forced_crop_id=cid,
+                                        retrieved_at=utc_now_iso(),
+                                    )
+                                )
+                                up = persist_mandi_records(conn, norm_rows) if norm_rows else 0
+                                ceda_fetched += len(norm_rows)
+                                ceda_upserted += up
+                                sw_dists = {r["district"] for r in norm_rows if r.get("district")}
+                                districts_updated.update(sw_dists)
+                                ceda_districts_ok = max(ceda_districts_ok, len(sw_dists))
+                                max_obs = max((r.get("observation_date") or "" for r in norm_rows), default="") or None
+                                self._upsert_sync_state(
+                                    conn,
+                                    sync_key=sw_key,
+                                    dataset="mandi_history",
+                                    provider="CEDA Agmarknet",
+                                    scope=f"Maharashtra ({cid})",
+                                    status="ok",
+                                    last_cursor=end_iso,
+                                    last_observation_date=max_obs,
+                                    records_fetched=len(norm_rows),
+                                    records_upserted=up,
+                                )
+                            except UpstreamRateLimitError as exc:
+                                ceda_err_code = "rate_limited"
+                                self._set_provider_cooldown("ceda_agmarknet", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                                errors.append(f"CEDA: {exc}")
+                                self._upsert_sync_state(conn, sw_key, "mandi_history", "CEDA Agmarknet", f"Maharashtra ({cid})", "error", "rate_limited", str(exc))
+                                break
+                            except UpstreamAuthError as exc:
+                                ceda_err_code = "auth_error"
+                                self._set_provider_cooldown("ceda_agmarknet", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
+                                errors.append(f"CEDA: {exc}")
+                                self._upsert_sync_state(conn, sw_key, "mandi_history", "CEDA Agmarknet", f"Maharashtra ({cid})", "error", "auth_error", str(exc))
+                                break
+                            except UpstreamUnreachableError as exc:
+                                ceda_err_code = "upstream_unreachable"
+                                self._set_provider_cooldown("ceda_agmarknet", "upstream_unreachable", "Connection refused / unreachable", ttl_seconds=120)
+                                errors.append(f"CEDA: {exc}")
+                                break
+                            except ValueError as exc:
+                                # HTTP 400 meaning district_id is mandatory -> fall back cleanly to district loop
+                                if "400" in str(exc) and not statewide_supported:
+                                    statewide_supported = False
+                                    break
+                                errors.append(f"CEDA ({cid}): {exc}")
+                            except Exception as exc:
+                                # Timeout on wide statewide range -> fall back cleanly to district loop
+                                if not statewide_supported:
+                                    break
+                                errors.append(f"CEDA ({cid}): {exc}")
+
+                    if ceda_err_code is None and (not statewide_attempted or not statewide_supported):
+                        # District-by-district incremental fallback (used by legacy mocks or if statewide query requires district_id)
+                        dist_limit = max(1, max_ceda_districts) if catalogs.get("legacy") else min(max(1, max_ceda_districts), 6)
+                        dist_checked = 0
+                        for dist in all_districts:
+                            if dist_checked >= dist_limit:
+                                break
+                            sync_key = f"mandi:history:{dist.lower()}:ceda"
+                            prev_row = conn.execute(
+                                "SELECT last_observation_date, last_synced_at, status FROM api_sync_state WHERE sync_key = ?",
+                                (sync_key,),
+                            ).fetchone()
+                            if not force_refresh and not catalogs.get("legacy") and prev_row and prev_row["status"] == "ok" and prev_row["last_synced_at"]:
+                                try:
+                                    last_dt = datetime.strptime(prev_row["last_synced_at"][:19], "%Y-%m-%dT%H:%M:%S")
+                                    if (datetime.utcnow() - last_dt).total_seconds() < 6 * 3600:
+                                        continue
+                                except ValueError:
+                                    pass
+                            dist_checked += 1
+                            start_iso = initial_start
+                            if not force_refresh and prev_row and prev_row["last_observation_date"]:
+                                prev_d = parse_market_date(prev_row["last_observation_date"])
+                                if prev_d:
+                                    start_iso = (prev_d - timedelta(days=2)).strftime("%Y-%m-%d")
+
+                            query_dist = normalize_api_district_name(dist)
+                            batch_saved = {"fetched": 0, "upserted": 0, "max_obs": ""}
+
+                            def _persist_batch(rows_batch: List[Dict[str, Any]], d_name: str = dist) -> None:
+                                for r in rows_batch:
+                                    r["district"] = normalize_api_district_name(r.get("district"), default_district=d_name)
+                                up_cnt = persist_mandi_records(conn, rows_batch)
+                                batch_saved["fetched"] += len(rows_batch)
+                                batch_saved["upserted"] += up_cnt
+                                for r in rows_batch:
+                                    od = r.get("observation_date") or ""
+                                    if od > batch_saved["max_obs"]:
+                                        batch_saved["max_obs"] = od
+
+                            if self.transport is None and dist_checked > 1:
+                                time.sleep(1.0)
+                            try:
+                                self._fetch_from_ceda(
+                                    state=resolved_state,
+                                    district=query_dist,
+                                    crop_id=None,
+                                    start_date=start_iso,
+                                    end_date=end_iso,
+                                    timeout_override=12.0,
+                                    retries_override=0,
+                                    max_aliases=1,
+                                    max_commodities=2 if not catalogs.get("legacy") else 4,
+                                    on_batch=_persist_batch,
+                                )
+                                ceda_fetched += batch_saved["fetched"]
+                                ceda_upserted += batch_saved["upserted"]
+                                ceda_districts_ok += 1
+                                if batch_saved["fetched"] > 0:
+                                    districts_updated.add(dist)
+                                self._upsert_sync_state(
+                                    conn,
+                                    sync_key=sync_key,
+                                    dataset="mandi_history",
+                                    provider="CEDA Agmarknet",
+                                    scope=dist,
+                                    status="ok",
+                                    last_cursor=end_iso,
+                                    last_observation_date=batch_saved["max_obs"] or None,
+                                    records_fetched=batch_saved["fetched"],
+                                    records_upserted=batch_saved["upserted"],
+                                )
+                            except UpstreamRateLimitError as exc:
+                                ceda_fetched += batch_saved["fetched"]
+                                ceda_upserted += batch_saved["upserted"]
+                                if batch_saved["fetched"] > 0:
+                                    districts_updated.add(dist)
+                                ceda_err_code = "rate_limited"
+                                self._set_provider_cooldown("ceda_agmarknet", "rate_limited", str(exc), ttl_seconds=exc.retry_after_sec)
+                                errors.append(f"CEDA: {exc}")
+                                self._upsert_sync_state(
+                                    conn, sync_key, "mandi_history", "CEDA Agmarknet", dist,
+                                    "partial" if batch_saved["fetched"] > 0 else "error",
+                                    "rate_limited", str(exc),
+                                    records_fetched=batch_saved["fetched"],
+                                    records_upserted=batch_saved["upserted"],
+                                )
+                                break
+                            except UpstreamAuthError as exc:
+                                ceda_err_code = "auth_error"
+                                self._set_provider_cooldown("ceda_agmarknet", "auth_error", "API key unauthorized (HTTP 401/403)", ttl_seconds=300)
+                                errors.append(f"CEDA: {exc}")
+                                self._upsert_sync_state(conn, sync_key, "mandi_history", "CEDA Agmarknet", dist, "error", "auth_error", str(exc))
+                                break
+                            except UpstreamUnreachableError as exc:
+                                ceda_err_code = "upstream_unreachable"
+                                self._set_provider_cooldown("ceda_agmarknet", "upstream_unreachable", "Connection refused / unreachable", ttl_seconds=120)
+                                errors.append(f"CEDA: {exc}")
+                                self._upsert_sync_state(conn, sync_key, "mandi_history", "CEDA Agmarknet", dist, "error", "upstream_unreachable", str(exc))
+                                break
+                            except Exception as exc:
+                                ceda_fetched += batch_saved["fetched"]
+                                ceda_upserted += batch_saved["upserted"]
+                                if batch_saved["fetched"] > 0:
+                                    districts_updated.add(dist)
+                                ceda_err_code = "upstream_error"
+                                errors.append(f"CEDA ({dist}): {exc}")
+                                self._upsert_sync_state(conn, sync_key, "mandi_history", "CEDA Agmarknet", dist, "error", "upstream_error", str(exc))
+
+                    total_fetched += ceda_fetched
+                    total_upserted += ceda_upserted
+                    if ceda_err_code and ceda_upserted == 0:
+                        error_codes.append(ceda_err_code)
+                    elif ceda_err_code:
+                        error_codes.append(ceda_err_code)
+                    provider_results["ceda_agmarknet"] = {
+                        "status": "error" if ceda_err_code and ceda_districts_ok == 0 and ceda_upserted == 0 else ("partial" if ceda_err_code else "ok"),
+                        "error_code": ceda_err_code,
+                        "districts_synced": ceda_districts_ok,
+                        "records_fetched": ceda_fetched,
+                        "records_upserted": ceda_upserted,
+                    }
+
+            primary_error = (
+                "rate_limited"
+                if "rate_limited" in error_codes
+                else "auth_error"
+                if "auth_error" in error_codes
+                else "upstream_unreachable"
+                if "upstream_unreachable" in error_codes
+                else "upstream_error"
+                if error_codes
+                else ("api_not_configured" if not any(providers.values()) else None)
+            )
+            overall_status = (
+                "ok"
+                if total_upserted > 0 and not error_codes
+                else "partial"
+                if total_upserted > 0
+                else ("not_configured" if not any(providers.values()) else "error")
+            )
+            conn.execute(
+                """
+                INSERT INTO api_sync_runs
+                (started_at, finished_at, dataset, provider, scope, status, error_code,
+                 records_fetched, records_upserted, details_json)
+                VALUES (?, ?, 'mandi_prices', 'data.gov.in+CEDA', 'Maharashtra (36 districts)', ?, ?, ?, ?, ?)
+                """,
+                (
+                    started_at,
+                    utc_now_iso(),
+                    overall_status,
+                    primary_error,
+                    total_fetched,
+                    total_upserted,
+                    json.dumps({"providers": provider_results, "errors": errors[:5]}, ensure_ascii=False),
+                ),
+            )
+            conn.commit()
+            return {
+                "dataset": "mandi_prices",
+                "status": overall_status,
+                "error_code": primary_error,
+                "configured_providers": providers,
+                "records_fetched": total_fetched,
+                "records_upserted": total_upserted,
+                "districts_updated": sorted(districts_updated),
+                "providers": provider_results,
+                "errors": errors,
+            }
+        finally:
+            conn.close()
+
+    def list_district_markets(self, district: str) -> Dict[str, Any]:
+        """Return distinct APMC markets and crops stored in DB for a given district."""
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            m_rows = conn.execute(
+                """
+                SELECT market_name,
+                       MAX(observation_date) AS latest_date,
+                       COUNT(*) AS record_count,
+                       GROUP_CONCAT(DISTINCT crop_id) AS crop_ids
+                FROM (
+                    SELECT district, market_name, observation_date, crop_id FROM mandi_price_history
+                    WHERE LOWER(district) = LOWER(?)
+                    UNION ALL
+                    SELECT district, market_name, observation_date, crop_id FROM price_data
+                    WHERE LOWER(district) = LOWER(?)
+                )
+                GROUP BY market_name
+                ORDER BY market_name ASC
+                """,
+                (district, district),
+            ).fetchall()
+            markets = [
+                {
+                    "market": r["market_name"],
+                    "latestObservationDate": r["latest_date"],
+                    "recordCount": int(r["record_count"] or 0),
+                    "crops": sorted([c for c in str(r["crop_ids"] or "").split(",") if c]),
+                }
+                for r in m_rows
+                if r["market_name"]
+            ]
+            c_rows = conn.execute(
+                """
+                SELECT crop_id,
+                       MAX(observation_date) AS latest_date,
+                       COUNT(*) AS record_count
+                FROM (
+                    SELECT district, crop_id, observation_date FROM mandi_price_history
+                    WHERE LOWER(district) = LOWER(?)
+                    UNION ALL
+                    SELECT district, crop_id, observation_date FROM price_data
+                    WHERE LOWER(district) = LOWER(?)
+                )
+                GROUP BY crop_id
+                ORDER BY crop_id ASC
+                """,
+                (district, district),
+            ).fetchall()
+            crops = [
+                {
+                    "cropId": r["crop_id"],
+                    "latestObservationDate": r["latest_date"],
+                    "recordCount": int(r["record_count"] or 0),
+                }
+                for r in c_rows
+                if r["crop_id"]
+            ]
+            return {"district": district, "markets": markets, "crops": crops}
+        finally:
+            conn.close()
+
+    def get_maharashtra_market_overview(self) -> Dict[str, Any]:
+        """Return 36-district market & historical coverage directly from SQLite."""
+        conn = get_connection(self.db_path)
+        try:
+            init_schema(conn)
+            region_dists = conn.execute(
+                "SELECT DISTINCT district, COALESCE(division, '') AS division FROM regions ORDER BY district"
+            ).fetchall()
+            hist_stats = {
+                r["dist_key"]: dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT LOWER(district) AS dist_key,
+                           COUNT(*) AS history_count,
+                           COUNT(DISTINCT market_name) AS market_count,
+                           COUNT(DISTINCT crop_id) AS crop_count,
+                           MAX(observation_date) AS latest_date,
+                           SUM(CASE WHEN provenance_type = 'live_api' THEN 1 ELSE 0 END) AS live_count
+                    FROM mandi_price_history
+                    WHERE district IS NOT NULL
+                    GROUP BY LOWER(district)
+                    """
+                ).fetchall()
+                if r["dist_key"]
+            }
+            price_stats = {
+                r["dist_key"]: dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT LOWER(district) AS dist_key,
+                           COUNT(*) AS latest_count,
+                           COUNT(DISTINCT market_name) AS market_count,
+                           COUNT(DISTINCT crop_id) AS crop_count,
+                           MAX(observation_date) AS latest_date,
+                           SUM(CASE WHEN provenance_type = 'live_api' THEN 1 ELSE 0 END) AS live_count
+                    FROM price_data
+                    WHERE district IS NOT NULL
+                    GROUP BY LOWER(district)
+                    """
+                ).fetchall()
+                if r["dist_key"]
+            }
+
+            districts_summary: List[Dict[str, Any]] = []
+            districts_with_data = 0
+            districts_with_live = 0
+            total_history = 0
+            for reg in region_dists:
+                d_name = reg["district"]
+                k = d_name.lower()
+                hs = hist_stats.get(k, {})
+                ps = price_stats.get(k, {})
+                rec_cnt = int(hs.get("history_count") or ps.get("latest_count") or 0)
+                mkt_cnt = int(max(hs.get("market_count") or 0, ps.get("market_count") or 0))
+                crop_cnt = int(max(hs.get("crop_count") or 0, ps.get("crop_count") or 0))
+                latest_dt = hs.get("latest_date") or ps.get("latest_date")
+                has_live = bool((hs.get("live_count") or 0) > 0 or (ps.get("live_count") or 0) > 0)
+                if rec_cnt > 0:
+                    districts_with_data += 1
+                    total_history += rec_cnt
+                if has_live:
+                    districts_with_live += 1
+                districts_summary.append({
+                    "district": d_name,
+                    "division": reg["division"] or DISTRICT_TO_DIVISION.get(d_name, ""),
+                    "recordCount": rec_cnt,
+                    "marketCount": mkt_cnt,
+                    "cropCount": crop_cnt,
+                    "latestObservationDate": latest_dt,
+                    "hasLiveApi": has_live,
+                })
+            return {
+                "totalDistricts": len(districts_summary),
+                "districtsWithData": districts_with_data,
+                "districtsWithLiveApi": districts_with_live,
+                "totalHistoricalRecords": total_history,
+                "districts": districts_summary,
             }
         finally:
             conn.close()

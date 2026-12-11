@@ -30,6 +30,7 @@ from ..config import (
     VALID_WATER_SOURCES,
 )
 from ..db import get_connection
+from .agri_api import load_stored_climate_for_region
 from .climate_scoring import normalize_sowing_month, score_temperature
 from .confidence import compute_confidence
 from .market_scoring import score_market
@@ -231,6 +232,11 @@ class HybridRecommendationEngine:
             ext_map = self._fetch_ext_factors(conn, region_id)
             prices_map = self._fetch_prices_by_district(conn, resolved_district)
             history_prices_map = self._fetch_price_history_by_district(conn, resolved_district)
+            resolved_weather_data = (
+                weather_data
+                if weather_data is not None
+                else load_stored_climate_for_region(conn, region)
+            )
         finally:
             conn.close()
 
@@ -281,14 +287,14 @@ class HybridRecommendationEngine:
                 region=region,
                 ext_factors=ext_factors,
                 sowing_month=norm_sowing_month,
-                weather_data=weather_data,
+                weather_data=resolved_weather_data,
             )
             rain_res = score_rainfall(
                 crop=crop,
                 region=region,
                 ext_factors=ext_factors,
                 sowing_month=norm_sowing_month,
-                weather_data=weather_data,
+                weather_data=resolved_weather_data,
             )
             all_temp_scenarios = temp_res.get("sowing_scenarios") or []
             all_rain_scenarios = rain_res.get("sowing_scenarios") or []
@@ -308,14 +314,14 @@ class HybridRecommendationEngine:
                             region=region,
                             ext_factors=ext_factors,
                             sowing_month=joint_best,
-                            weather_data=weather_data,
+                            weather_data=resolved_weather_data,
                         )
                         rain_res = score_rainfall(
                             crop=crop,
                             region=region,
                             ext_factors=ext_factors,
                             sowing_month=joint_best,
-                            weather_data=weather_data,
+                            weather_data=resolved_weather_data,
                         )
 
             if temp_res.get("data_source"):
@@ -384,7 +390,7 @@ class HybridRecommendationEngine:
                 "water": water_res["water_score"],
                 "growing_water": water_res["growing_water_score"],
                 "history": history_score,
-                "market": market_res["score"],
+                "market": market_res.get("factor_score"),
             }
 
             missing_data: List[str] = []

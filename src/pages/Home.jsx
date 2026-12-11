@@ -2,7 +2,7 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useFarm } from '../context/FarmContext';
 import Header from '../components/Header';
-import { MapPin, Building2, ChevronRight, Sprout, Search, BookOpen, FlaskConical, Store } from 'lucide-react';
+import { MapPin, Building2, ChevronRight, Sprout, Search, BookOpen, FlaskConical } from 'lucide-react';
 
 export default function Home() {
   const navigate = useNavigate();
@@ -141,28 +141,6 @@ export default function Home() {
             <div className="action-card-text">
               <h3 className="action-card-title">{t('cropFactsTitle')}</h3>
               <p className="action-card-desc">{t('cropFactsSub')}</p>
-            </div>
-          </button>
-
-          {/* 5. Amber Button: Live & Historical Mandi Market Explorer */}
-          <button
-            type="button"
-            className="action-big-card"
-            style={{
-              backgroundColor: '#e7dc8f',
-              borderWidth: '3.8px',
-              borderStyle: 'solid',
-              borderColor: '#FFE082',
-              boxShadow: '0 3px 10px rgba(230, 81, 0, 0.08)'
-            }}
-            onClick={() => navigate('/market')}
-          >
-            <div className="action-icon-circle" style={{ background: '#FFF8E1' }}>
-              <Store size={28} color="#E65100" />
-            </div>
-            <div className="action-card-text">
-              <h3 className="action-card-title" style={{ color: '#BF360C' }}>{t('marketExplorerTitle')}</h3>
-              <p className="action-card-desc" style={{ color: '#E65100' }}>{t('marketExplorerSub')}</p>
             </div>
           </button>
         </section>

@@ -537,8 +537,113 @@ def score_market(
     )
 
     if active_price is None:
+        if fallback_est_price is not None and fallback_est_price > 0:
+            mid_yield = (yield_min + yield_max) / 2.0
+            mid_cost = (cost_min + cost_max) / 2.0
+            expected_revenue = mid_yield * fallback_est_price
+            expected_profit = expected_revenue - mid_cost
+            roi_ratio = expected_profit / max(1000.0, mid_cost)
+
+            if roi_ratio <= 0:
+                roi_score = max(25.0, 42.0 + roi_ratio * 20.0)
+            else:
+                roi_score = 45.0 + 50.0 * (1.0 - math.exp(-0.85 * roi_ratio))
+
+            # Modest discount vs verified district APMC / MSP so verified prices retain priority
+            final_score = round(max(25.0, min(95.0, roi_score - 5.0)))
+            roi_percent = round(roi_ratio * 100.0, 1)
+
+            if final_score >= 78:
+                econ_tier = "high"
+            elif final_score >= 60:
+                econ_tier = "moderate"
+            else:
+                econ_tier = "low"
+
+            baseline_scenarios = _build_profitability_scenarios(
+                yield_min=yield_min,
+                yield_max=yield_max,
+                cost_min=cost_min,
+                cost_max=cost_max,
+                acres=acres,
+                active_price=fallback_est_price,
+                low_price=fallback_est_price,
+                high_price=fallback_est_price,
+                price_basis="estimated_baseline",
+            )
+            baseline_scenarios["isIndicativeBaseline"] = True
+            baseline_scenarios["measuredVsEstimated"]["price"] = "estimated_crop_baseline"
+
+            est_label_mr = f"अंदाजित सरासरी बाजारभाव (₹{int(round(fallback_est_price)):,}/क्विं. • स्थानिक APMC/हमीभाव नाही)"
+            est_label_en = f"Baseline market estimate (₹{int(round(fallback_est_price)):,}/qtl • no district APMC/MSP)"
+
+            return {
+                "score": float(final_score),
+                "factor_score": None,
+                "coverage_fraction": 0.0,
+                "market_status": "unavailable",
+                "economics": economics,
+                "cost_breakdown": cost_breakdown,
+                "scenarios": baseline_scenarios,
+                "economic_potential": {
+                    "score": float(final_score),
+                    "tier": econ_tier,
+                    "status": "indicative_baseline",
+                    "activePriceSource": "baseline_estimate",
+                    "isIndicativeEstimate": True,
+                    "freshnessStatus": "baseline",
+                    "isStale": False,
+                    "provenanceType": "catalog_baseline",
+                    "originType": "catalog_baseline",
+                    "isSeeded": False,
+                    "reliability": "low",
+                    "expectedProfitPerAcre": round(expected_profit),
+                    "roiPercent": roi_percent,
+                    "priceTrendPct": None,
+                    "trendStatus": "insufficient_history",
+                    "scenarios": baseline_scenarios,
+                },
+                "market_info": {
+                    "status": "unavailable",
+                    "activePriceSource": "unavailable",
+                    "avgModal": None,
+                    "minModal": None,
+                    "maxModal": None,
+                    "mspPrice": None,
+                    "baselinePrice": round(fallback_est_price, 2),
+                    "priceVsMspPct": None,
+                    "latestDate": None,
+                    "observationDate": None,
+                    "retrievedAt": None,
+                    "priceAgeDays": None,
+                    "freshnessStatus": "unavailable",
+                    "isStale": False,
+                    "provenanceType": "unavailable",
+                    "dataSource": None,
+                    "priceUnit": "INR/Quintal",
+                    "aggregationMethod": "unavailable",
+                    "arrivalQuantityTotal": None,
+                    "priceTrendPct": None,
+                    "trendStatus": "insufficient_history",
+                    "trendDirection": "unavailable",
+                    "trendDetails": trend_info,
+                    "markets": [],
+                    "expectedRevenuePerAcre": round(expected_revenue),
+                    "expectedCostPerAcre": round(mid_cost),
+                    "expectedProfitPerAcre": round(expected_profit),
+                    "roiPercent": roi_percent,
+                    "sourceLabel_en": est_label_en,
+                    "sourceLabel_mr": est_label_mr,
+                    "costBreakdown": cost_breakdown,
+                    "scenarios": baseline_scenarios,
+                },
+                "reason_mr": f"{est_label_mr} • अंदाजे नफा ₹{int(round(expected_profit)):,}/एकर",
+                "reason_en": f"{est_label_en} • Est. profit ₹{int(round(expected_profit)):,}/acre ({roi_percent}% ROI)",
+            }
+
         return {
             "score": None,
+            "factor_score": None,
             "coverage_fraction": 0.0,
             "market_status": "unavailable",
             "economics": economics,
@@ -549,6 +654,7 @@ def score_market(
                 "tier": "unavailable",
                 "status": "unavailable",
                 "activePriceSource": "unavailable",
+                "isIndicativeEstimate": False,
                 "freshnessStatus": "unavailable",
                 "isStale": False,
                 "provenanceType": "unavailable",
@@ -703,6 +809,7 @@ def score_market(
         "tier": econ_tier,
         "status": market_status,
         "activePriceSource": active_price_source,
+        "isIndicativeEstimate": False,
         "freshnessStatus": freshness_status,
         "isStale": is_stale,
         "provenanceType": provenance_type,
@@ -718,6 +825,7 @@ def score_market(
 
     return {
         "score": float(final_score),
+        "factor_score": float(final_score),
         "coverage_fraction": cov_fraction,
         "market_status": market_status,
         "economics": economics,

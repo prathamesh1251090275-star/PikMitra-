@@ -73,11 +73,10 @@ export function FarmProvider({ children }) {
 
   // Authoritative Python Backend State
   const [backendCrops, setBackendCrops] = useState(null);
+  const [dbCropsCatalog, setDbCropsCatalog] = useState(null);
   const [soilHealthGap, setSoilHealthGap] = useState(null);
   const [backendMeta, setBackendMeta] = useState(null);
   const [lastSyncedInputsKey, setLastSyncedInputsKey] = useState('');
-  const [districtMandi, setDistrictMandi] = useState({});
-  const [marketMeta, setMarketMeta] = useState({ dateStatus: 'loading', sync: null, apiStatus: null, message: null });
   const [loadingRecommendations, setLoadingRecommendations] = useState(true);
   const [recommendationError, setRecommendationError] = useState(null);
   const [isOfflineDemo, setIsOfflineDemo] = useState(false);
@@ -86,7 +85,6 @@ export function FarmProvider({ children }) {
   // from overwriting newer state or falsely clearing loadingRecommendations.
   const recRequestSeqRef = useRef(createRequestSequence());
   const recAbortRef = useRef(null);
-  const marketRequestSeqRef = useRef(createRequestSequence());
 
   // Sync preferences with localStorage
   useEffect(() => { localStorage.setItem('pm_lang', lang); }, [lang]);
@@ -226,117 +224,29 @@ export function FarmProvider({ children }) {
     };
   }, [fetchRecommendations]);
 
-  // Fetch district mandi prices from Python API (no static fake fallback)
-  const fetchDistrictMarket = useCallback(async (targetDistrict = district, opts = {}, signal) => {
-    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
-    if (!cleanDistrict) {
-      throw new Error('District is required to fetch mandi prices');
-    }
-    const isDefaultSummary = !opts.cropId && !opts.date && !opts.startDate && !opts.endDate && cleanDistrict === district;
-    const marketSeq = isDefaultSummary ? marketRequestSeqRef.current.next() : null;
-
-    const qs = new URLSearchParams();
-    if (opts.cropId) qs.set('crop', opts.cropId);
-    if (opts.date) qs.set('date', opts.date);
-    if (opts.startDate) qs.set('start_date', opts.startDate);
-    if (opts.endDate) qs.set('end_date', opts.endDate);
-    if (opts.refresh) qs.set('refresh', '1');
-    const queryStr = qs.toString() ? `?${qs.toString()}` : '';
-    try {
-      const res = await fetch(`/api/market/${encodeURIComponent(cleanDistrict)}${queryStr}`, { signal });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data) {
-        if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
-          setDistrictMandi(data.markets || {});
-          setMarketMeta({
-            dateStatus: data.dateStatus || 'available',
-            sync: data.sync || null,
-            apiStatus: data.apiStatus || null,
-            message: data.message || null,
-          });
-        }
-        return data;
-      }
-      if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
-        setDistrictMandi({});
-        setMarketMeta({ dateStatus: 'unavailable', sync: null, apiStatus: null, message: data?.error || 'Market API unavailable' });
-      }
-      return data;
-    } catch (err) {
-      if (err?.name === 'AbortError') return null;
-      if (isDefaultSummary && marketRequestSeqRef.current.isLatest(marketSeq)) {
-        setDistrictMandi({});
-        setMarketMeta({ dateStatus: 'unavailable', sync: null, apiStatus: null, message: 'Market API unavailable' });
-      }
-      return null;
-    }
-  }, [district]);
-
-  const fetchMarketHistory = useCallback(async ({
-    targetDistrict = district,
-    cropId = null,
-    market = null,
-    date = null,
-    startDate = null,
-    endDate = null,
-    refresh = false,
-    signal = undefined,
-  } = {}) => {
-    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
-    if (!cleanDistrict) {
-      throw new Error('District is required for mandi history lookup');
-    }
-    const qs = new URLSearchParams({ district: cleanDistrict });
-    if (cropId) qs.set('crop', cropId);
-    if (market) qs.set('market', market);
-    if (date) qs.set('date', date);
-    if (startDate) qs.set('start_date', startDate);
-    if (endDate) qs.set('end_date', endDate);
-    if (refresh) qs.set('refresh', '1');
-    const res = await fetch(`/api/market/history?${qs.toString()}`, { signal });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    return data;
-  }, [district]);
-
-  const refreshMandiPrices = useCallback(async ({
-    targetDistrict = district,
-    cropId = null,
-    date = null,
-    startDate = null,
-    endDate = null,
-  } = {}) => {
-    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
-    if (!cleanDistrict) {
-      throw new Error('District is required to refresh mandi prices');
-    }
-    const res = await fetch('/api/market/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        district: cleanDistrict,
-        crop_id: cropId,
-        date,
-        start_date: startDate,
-        end_date: endDate,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    await fetchDistrictMarket(cleanDistrict);
-    await fetchRecommendations();
-    return data;
-  }, [district, fetchDistrictMarket, fetchRecommendations]);
-
   useEffect(() => {
     const controller = new AbortController();
-    fetchDistrictMarket(district, {}, controller.signal);
+    fetch('/api/crops', { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.crops) && data.crops.length > 0) {
+          setDbCropsCatalog(data.crops);
+        }
+      })
+      .catch(() => {});
     return () => controller.abort();
-  }, [district, fetchDistrictMarket]);
+  }, []);
+
+  const fetchDistrictWeather = useCallback(async (targetDistrict = district, targetTehsil = tehsil, signal = undefined) => {
+    const cleanDistrict = typeof targetDistrict === 'string' ? targetDistrict.trim() : '';
+    if (!cleanDistrict) return null;
+    const qs = new URLSearchParams({ district: cleanDistrict });
+    if (targetTehsil) qs.set('tehsil', targetTehsil);
+    const res = await fetch(`/api/weather?${qs.toString()}`, { signal });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    return data;
+  }, [district, tehsil]);
 
   const saveSoilLabProfile = async (profile) => {
     if (!profile) return;
@@ -405,9 +315,17 @@ export function FarmProvider({ children }) {
     return [];
   }, [backendCrops, recommendationState.isOfflineDemoActive, normalizedAcres]);
 
-  // Static encyclopedia catalog fallback solely for Crop Catalog / Crop Details encyclopedia viewing
+  // Hydrate crop encyclopedia catalog from SQLite (/api/crops) first, using static JS only when backend is offline
   const catalogCrops = useMemo(() => {
     if (crops.length > 0) return crops;
+    if (Array.isArray(dbCropsCatalog) && dbCropsCatalog.length > 0) {
+      return dbCropsCatalog.map((c) => ({
+        ...c,
+        score: null,
+        agronomic_score: null,
+        economic_score: null,
+      }));
+    }
     return CROPS_DATA.map((c) => ({
       ...c,
       score: null,
@@ -415,7 +333,7 @@ export function FarmProvider({ children }) {
       economic_score: null,
       isStaticCatalogFallback: true,
     }));
-  }, [crops]);
+  }, [crops, dbCropsCatalog]);
 
   const partitionedCrops = useMemo(() => partitionRecommendations(crops), [crops]);
 
@@ -530,11 +448,7 @@ export function FarmProvider({ children }) {
     isOfflineDemoActive: recommendationState.isOfflineDemoActive,
     enableOfflineDemo,
     disableOfflineDemo,
-    districtMandi,
-    marketMeta,
-    fetchDistrictMarket,
-    fetchMarketHistory,
-    refreshMandiPrices,
+    fetchDistrictWeather,
     bookmarks,
     toggleBookmark,
     history,

@@ -900,6 +900,69 @@ MANDI_API_CONFIG = {
     "trend_min_dates_per_period": 2,
     "data_gov_in_page_limit": 200,
     "data_gov_in_max_records": 1000,
+    "statewide_max_records": 10000,
+    "statewide_page_limit": 500,
+    "ceda_default_crops": [
+        "soybean", "tur", "gram", "cotton", "onion", "jowar",
+        "wheat", "maize", "groundnut", "tomato", "orange", "pomegranate",
+    ],
+}
+
+# Official Agro-Climatology, Weather & Soil API Allowlist & Defaults
+AGRI_API_CONFIG = {
+    "nasa_power_climatology_url": "https://power.larc.nasa.gov/api/temporal/climatology/point",
+    "nasa_power_daily_url": "https://power.larc.nasa.gov/api/temporal/daily/point",
+    "open_meteo_forecast_url": "https://api.open-meteo.com/v1/forecast",
+    "open_meteo_archive_url": "https://archive-api.open-meteo.com/v1/archive",
+    "isric_soilgrids_url": "https://rest.isric.org/soilgrids/v2.0/properties/query",
+    "allowed_hosts": (
+        "power.larc.nasa.gov",
+        "api.open-meteo.com",
+        "archive-api.open-meteo.com",
+        "rest.isric.org",
+    ),
+    "request_timeout_seconds": 12.0,
+    "soilgrids_timeout_seconds": 10.0,
+    "max_retries": 2,
+    "climate_sync_ttl_hours": 168,   # 7 days for rolling climatology/observed monthly window
+    "weather_sync_ttl_hours": 12,    # 12 hours for daily weather observations
+    "auto_sync_interval_seconds": 1800,  # 30 minutes periodic background sync
+}
+
+# Canonical 36 Maharashtra Districts & Official Legacy/AGMARKNET Name Aliases
+MAHARASHTRA_DISTRICT_ALIASES = {
+    "ahmednagar": "Ahilyanagar",
+    "ahmadnagar": "Ahilyanagar",
+    "ahilyanagar": "Ahilyanagar",
+    "aurangabad": "Chhatrapati Sambhajinagar",
+    "chhatrapati sambhajinagar": "Chhatrapati Sambhajinagar",
+    "sambhajinagar": "Chhatrapati Sambhajinagar",
+    "osmanabad": "Dharashiv",
+    "dharashiv": "Dharashiv",
+    "buldana": "Buldhana",
+    "buldhana": "Buldhana",
+    "gondiya": "Gondia",
+    "gondia": "Gondia",
+    "raigarh": "Raigad",
+    "raigad": "Raigad",
+    "mumbai": "Mumbai City",
+    "mumbai city": "Mumbai City",
+    "mumbai suburban": "Mumbai Suburban",
+    "sholapur": "Solapur",
+    "yeotmal": "Yavatmal",
+    "nasik": "Nashik",
+    "jalna": "Jalna",
+    "beed": "Beed",
+    "bid": "Beed",
+}
+
+DISTRICT_API_QUERY_ALIASES = {
+    "Ahilyanagar": ["Ahilyanagar", "Ahmednagar"],
+    "Chhatrapati Sambhajinagar": ["Chhatrapati Sambhajinagar", "Aurangabad"],
+    "Dharashiv": ["Dharashiv", "Osmanabad"],
+    "Mumbai City": ["Mumbai City", "Mumbai"],
+    "Buldhana": ["Buldhana", "Buldana"],
+    "Gondia": ["Gondia", "Gondiya"],
 }
 
 # Mapping between internal crop_id and AGMARKNET / CEDA commodity names
@@ -934,7 +997,7 @@ CROP_COMMODITY_ALIASES = {
     "ragi": ["Ragi (Finger Millet)", "Ragi"],
     "rice": ["Paddy(Dhan)(Common)", "Rice"],
     "groundnut": ["Groundnut", "Ground Nut Seed"],
-    "sesame": ["Sesamum(Sesame,Gingelly,Til)", "Sesame"],
+    "sesame": ["Sesamum(Sesame,Gingelly,Til)", "Sesamum(SesameGingellyTil)", "Sesame"],
     "linseed": ["Linseed"],
     "castor": ["Castor Seed"],
     "masoor": ["Lentil (Masur)(Whole)", "Masoor"],
