@@ -40,6 +40,7 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
             self.assertEqual(health["schema_version"], SCHEMA_VERSION)
             self.assertEqual(health["counts"]["crops"], 55)
             self.assertEqual(health["counts"]["regions"], 362)
+            self.assertEqual(health["counts"]["soil_data"], 362)
 
             # Insert a farmer soil lab report + a live_api market row + record Ausa region_id
             conn = get_connection(db_path)
@@ -66,12 +67,13 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
                     provenance_type = excluded.provenance_type
                 """
             )
-            # Simulate partial reference state: wipe crops table while keeping farmer report
+            # Simulate partial reference state: wipe crops table & most soil_data rows while keeping farmer report
             conn.execute("DELETE FROM crops")
+            conn.execute("DELETE FROM soil_data WHERE region_id != ?", (ausa_id,))
             conn.commit()
             conn.close()
 
-            # ensure_database_initialized detects empty crops, re-seeds via UPSERT, preserves farmer report & live price & region_id
+            # ensure_database_initialized detects empty crops / partial soil_data, re-seeds via UPSERT, preserves farmer report & live price & region_id
             reinit = ensure_database_initialized(db_path)
             self.assertTrue(reinit["existed"])
             self.assertTrue(reinit["seeded"])
@@ -81,6 +83,7 @@ class Agent6StabilitySecurityTestCase(unittest.TestCase):
             conn = get_connection(db_path)
             try:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM crops").fetchone()[0], 55)
+                self.assertEqual(conn.execute("SELECT COUNT(DISTINCT region_id) FROM soil_data").fetchone()[0], 362)
                 reports = conn.execute("SELECT * FROM soil_lab_reports").fetchall()
                 self.assertEqual(len(reports), 1)
                 self.assertEqual(reports[0]["profile_name"], "Farmer Plot A")

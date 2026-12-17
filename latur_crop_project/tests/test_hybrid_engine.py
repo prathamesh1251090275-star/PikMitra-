@@ -220,7 +220,7 @@ class HybridEngineTestCase(unittest.TestCase):
         self.assertGreater(mango_konkan["suitability_score"], cotton_konkan["suitability_score"])
 
     def test_7_unavailable_market_sets_market_null_and_missing_data(self):
-        # Solapur now has district APMC market coverage for pomegranate while still lacking regional soil chemistry
+        # Solapur/Sangola now has both district APMC pomegranate market coverage AND regional SoilGrids baseline (with EC=NULL)
         res = self.engine.recommend(
             district="Solapur",
             tehsil="Sangola",
@@ -228,21 +228,22 @@ class HybridEngineTestCase(unittest.TestCase):
             water_source="drip",
             mode="standard",
         )
-        self.assertFalse(res["regional_soil_available"])
+        self.assertTrue(res["regional_soil_available"])
         pom = self._by_id(res, "pomegranate")
         self.assertIsNotNone(pom["factors"]["market"])
         self.assertNotIn("market", pom["missing_data"])
-        self.assertIn("regional_soil_chemistry", pom["missing_data"])
+        self.assertIn("ec", pom["missing_data"])
         self.assertNotEqual(pom["marketInfo"]["status"], "unavailable")
         self.assertEqual(pom["confidence"], "medium")
 
-        # When APMC, MSP, and non-MSP benchmarks are absent in an isolated DB, factors.market is None & missing_data includes 'market'
+        # When APMC, MSP, and non-MSP benchmarks (and regional soil) are absent in an isolated DB, missing_data reports both cleanly
         with tempfile.TemporaryDirectory() as tmp:
             db_unavail = os.path.join(tmp, "unavail_mkt.db")
             seed_database(db_unavail)
             conn = get_connection(db_unavail)
             conn.execute("DELETE FROM price_data")
             conn.execute("DELETE FROM mandi_price_history")
+            conn.execute("DELETE FROM soil_data WHERE region_id IN (SELECT region_id FROM regions WHERE district='Solapur' AND tehsil='Sangola')")
             conn.execute("UPDATE crops SET msp_price = NULL")
             conn.commit()
             conn.close()
@@ -259,9 +260,11 @@ class HybridEngineTestCase(unittest.TestCase):
                     water_source="drip",
                     mode="standard",
                 )
+            self.assertFalse(res_u["regional_soil_available"])
             pom_u = self._by_id(res_u, "pomegranate")
             self.assertIsNone(pom_u["factors"]["market"])
             self.assertIn("market", pom_u["missing_data"])
+            self.assertIn("regional_soil_chemistry", pom_u["missing_data"])
             self.assertEqual(pom_u["marketInfo"]["status"], "unavailable")
             self.assertLess(pom_u["data_coverage_percent"], 80.0)
             self.assertEqual(pom_u["confidence"], "medium")
@@ -1026,6 +1029,54 @@ class HybridEngineTestCase(unittest.TestCase):
         self.assertTrue(onion_pune["marketInfo"]["isRegionalFallback"])
         self.assertIn(onion_pune["marketInfo"]["fallbackSourceDistrict"], ("Satara", "Solapur"))
         self.assertNotEqual(onion_pune["marketInfo"]["provenanceType"], "live_api")
+
+    def test_32_all_362_tehsils_have_soil_data_and_honest_provenance(self):
+        conn = get_connection(self.db_path)
+        try:
+            regions_cnt = conn.execute("SELECT COUNT(*) FROM regions").fetchone()[0]
+            soil_regions_cnt = conn.execute("SELECT COUNT(DISTINCT region_id) FROM soil_data").fetchone()[0]
+            soil_districts_cnt = conn.execute(
+                "SELECT COUNT(DISTINCT r.district) FROM soil_data s JOIN regions r ON r.region_id = s.region_id"
+            ).fetchone()[0]
+            self.assertEqual(regions_cnt, 362)
+            self.assertEqual(soil_regions_cnt, 362)
+            self.assertEqual(soil_districts_cnt, 36)
+
+            # Verify no unmeasured baseline fabricated EC or is_measured=1
+            fabricated_ec = conn.execute("SELECT COUNT(*) FROM soil_data WHERE ec IS NOT NULL AND is_measured = 0").fetchone()[0]
+            self.assertEqual(fabricated_ec, 0)
+
+            # Verify realistic regional variation (Konkan laterite acidic vs Marathwada Vertisol alkaline)
+            ratnagiri_ph = conn.execute(
+                "SELECT s.ph FROM soil_data s JOIN regions r ON r.region_id = s.region_id WHERE r.district='Ratnagiri' AND r.tehsil='Ratnagiri'"
+            ).fetchone()["ph"]
+            gondia_ph = conn.execute(
+                "SELECT s.ph FROM soil_data s JOIN regions r ON r.region_id = s.region_id WHERE r.district='Gondia' AND r.tehsil='Gondia'"
+            ).fetchone()["ph"]
+            latur_ph = conn.execute(
+                "SELECT s.ph FROM soil_data s JOIN regions r ON r.region_id = s.region_id WHERE r.district='Latur' AND r.tehsil='Ausa'"
+            ).fetchone()["ph"]
+            self.assertLess(ratnagiri_ph, 6.2)
+            self.assertLess(gondia_ph, 7.0)
+            self.assertGreater(latur_ph, 7.2)
+        finally:
+            conn.close()
+
+        # Verify standard-mode scoring works across all divisions even with soil_type=None (using regional soil chemistry)
+        for dist, teh in [
+            ("Ratnagiri", "Ratnagiri"),
+            ("Solapur", "Sangola"),
+            ("Pune", "Baramati"),
+            ("Nashik", "Niphad"),
+            ("Gondia", "Gondia"),
+            ("Latur", "Ausa"),
+        ]:
+            res = self.engine.recommend(district=dist, tehsil=teh, soil_type=None, water_source="drip", mode="standard")
+            self.assertTrue(res["regional_soil_available"], f"{dist}/{teh} missing regional soil")
+            self.assertEqual(res["soil_provenance"], "soilgrids_modelled")
+            self.assertFalse(res["soil_metadata"]["is_field_lab_measurement"])
+            self.assertGreater(res["confirmed_count"], 5, f"{dist}/{teh} should produce confirmed recommendations")
+            self.assertEqual(res["insufficient_data_count"], 0, f"{dist}/{teh} should not hit insufficient_data")
 
 
 if __name__ == "__main__":

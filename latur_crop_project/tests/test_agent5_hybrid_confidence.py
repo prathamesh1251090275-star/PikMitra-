@@ -33,14 +33,25 @@ class Agent5HybridConfidenceTestCase(unittest.TestCase):
         self.fail(f"Crop {crop_id} not found")
 
     def test_1_missing_critical_soil_and_climate_marked_insufficient_data(self):
-        # Region with NO regional soil_data row (Solapur) and soil_type=None -> soil is None -> insufficient_data
-        res = self.engine.recommend(
-            district="Solapur",
-            tehsil="Sangola",
-            soil_type=None,
-            water_source="drip",
-            mode="standard",
-        )
+        # Region with NO regional soil_data row and soil_type=None -> soil is None -> insufficient_data
+        with tempfile.TemporaryDirectory() as tmp:
+            db_no_soil = os.path.join(tmp, "no_soil.db")
+            seed_database(db_no_soil)
+            conn = get_connection(db_no_soil)
+            conn.execute(
+                "DELETE FROM soil_data WHERE region_id IN (SELECT region_id FROM regions WHERE district='Solapur' AND tehsil='Sangola')"
+            )
+            conn.commit()
+            conn.close()
+
+            eng_no_soil = HybridRecommendationEngine(db_path=db_no_soil)
+            res = eng_no_soil.recommend(
+                district="Solapur",
+                tehsil="Sangola",
+                soil_type=None,
+                water_source="drip",
+                mode="standard",
+            )
         self.assertEqual(res["confirmed_count"], 0)
         self.assertEqual(res["insufficient_data_count"], res["count"])
         pom = self._by_id(res, "pomegranate")

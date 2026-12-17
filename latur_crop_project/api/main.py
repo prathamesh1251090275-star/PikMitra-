@@ -518,9 +518,14 @@ class RecommendationHandler(BaseHTTPRequestHandler):
                     """
                     SELECT r.region_id, r.division, r.district, r.tehsil, r.latitude, r.longitude,
                            s.ph, s.ec, s.ec_unit, s.organic_carbon, s.nitrogen, s.phosphorus, s.potassium,
-                           s.measurement_date, s.data_source
+                           s.soil_texture, s.measurement_date, s.data_source
                     FROM regions r
-                    LEFT JOIN soil_data s ON s.region_id = r.region_id
+                    LEFT JOIN soil_data s ON s.id = (
+                        SELECT id FROM soil_data
+                        WHERE region_id = r.region_id
+                        ORDER BY is_measured DESC, measurement_date DESC, id DESC
+                        LIMIT 1
+                    )
                     ORDER BY r.district, r.tehsil
                     """
                 ).fetchall()

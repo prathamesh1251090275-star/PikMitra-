@@ -810,8 +810,8 @@ class AgriDataSyncService:
                 dist = item["district"]
                 sync_key = f"soil:district:{dist.lower()}"
                 existing_soil = conn.execute(
-                    "SELECT id FROM soil_data WHERE region_id = ? LIMIT 1",
-                    (rid,),
+                    "SELECT id FROM soil_data WHERE region_id = ? AND (is_measured = 1 OR data_source = ?) LIMIT 1",
+                    (rid, SOILGRIDS_SOURCE),
                 ).fetchone()
                 if existing_soil and not force_refresh:
                     skipped += 1
